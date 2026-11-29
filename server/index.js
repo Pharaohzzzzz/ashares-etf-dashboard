@@ -3,6 +3,7 @@
 const path = require('node:path');
 const { createDatabase } = require('./db');
 const { MarketService } = require('./service');
+const { fetchQuotes } = require('./provider');
 const { createApp } = require('./app');
 const { createScheduler } = require('./scheduler');
 const { createRotatingLogger } = require('./rotating-logger');
@@ -19,7 +20,7 @@ const logger = createRotatingLogger({
   keep: Number(process.env.LOG_ROTATION_FILES || 5)
 });
 const db = createDatabase(dbPath);
-const service = new MarketService({ db });
+const service = new MarketService({ db, quoteBatchProvider: fetchQuotes });
 const server = createApp({ service, logger });
 const scheduler = createScheduler(service, { log: logger.log });
 

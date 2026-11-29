@@ -2,8 +2,8 @@
 
 const { setTimeout: delay } = require('node:timers/promises');
 const { getMarket } = require('../config/etfs');
-const { getOfficialShareAction } = require('../config/etf-share-actions');
-const { calculateShareStreak, percentile } = require('./metrics');
+const { getOfficialShareAction, getShareAdjustmentKind } = require('../config/etf-share-actions');
+const { calculateShareStreak, officialShareDelta, percentile } = require('./metrics');
 const { splitDateRange } = require('./official-shares');
 const { shanghaiClock } = require('./trading-calendar');
 
@@ -52,7 +52,7 @@ function calculateExtendedRange({ code, selectedDays, dates, shares, closes, cal
   const hasBaseline = Number.isInteger(selectedDays) && dates.length > selectedDays;
   const first = Number(hasBaseline);
   const byShareDate = new Map(shares.map((row) => [row.tradeDate, row]));
-  const byCloseDate = new Map(closes.map((row) => [row.date, row.rawClose]));
+  const byCloseDate = new Map(closes.map((row) => [row.date, row]));
   let deltaDays = 0;
   let estimatedDays = 0;
   let segment = 0;
@@ -65,15 +65,18 @@ function calculateExtendedRange({ code, selectedDays, dates, shares, closes, cal
   const points = dates.slice(first).map((date, index) => {
     const current = byShareDate.get(date);
     const previous = byShareDate.get(dates[first + index - 1]);
-    const close = byCloseDate.get(date) ?? null;
+    const closeRecord = byCloseDate.get(date);
+    const rawClose = closeRecord?.rawClose;
+    const close = Number.isFinite(rawClose) && rawClose > 0 ? rawClose : null;
     const shareAction = getOfficialShareAction(code, date);
-    const shareDelta = current && previous && !shareAction ? current.shares - previous.shares : null;
-    const estimateGapReason = shareAction ? 'share_split'
-      : !current ? 'missing_share'
+    const shareDelta = officialShareDelta(current?.shares, previous?.shares, shareAction);
+    const estimateGapReason = getShareAdjustmentKind(shareAction) ?? (
+      !current ? 'missing_share'
         : !index && !hasBaseline && calendarComplete ? 'baseline'
           : !previous ? 'missing_previous_share'
-            : close === null ? 'missing_price' : null;
-    const estimatedSubscription = estimateGapReason ? null : shareDelta * close;
+            : close === null ? 'missing_price' : null
+    );
+    const estimatedSubscription = !estimateGapReason && shareDelta !== null ? shareDelta * close : null;
     if (shareDelta !== null) {
       deltaDays += 1;
       deltaTotal += shareDelta;
@@ -99,6 +102,7 @@ function calculateExtendedRange({ code, selectedDays, dates, shares, closes, cal
       officialFetchedAt: current?.officialFetchedAt ?? null,
       shareDelta,
       close,
+      closeSource: close === null ? null : `${closeRecord.rawCloseSource || '东方财富'}不复权日线`,
       estimatedSubscription,
       cumulativeShareDelta: previousDelta ? segmentDelta : null,
       cumulativeEstimatedSubscription: previousEstimated ? segmentEstimate : null,
@@ -221,7 +225,7 @@ class ExtendedShareHistory {
       sourceUrl: market.url,
       historyStartBound: lower,
       note: '按交易日对齐官方总份额与当日不复权收盘；估算在缺口后按连续区间重新累计。',
-      streak: calculateShareStreak(shares, dates),
+      streak: calculateShareStreak(shares, dates, code),
       range,
       backfill: { status, message, completed: range.coverage.availableDays, requested: range.coverage.effectiveDays }
     };

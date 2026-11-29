@@ -10,16 +10,19 @@ const {
   percentile,
   periodReturn,
   annualizedVolatility,
+  officialShareDelta,
   calculateShareStreak,
   calculateShareWindow,
   calculateSignals
 } = require('./metrics');
+const { getOfficialShareAction, getShareAdjustmentKind } = require('../config/etf-share-actions');
 const {
   SIGNAL_PARAMETERS,
   buildSignalScores
 } = require('./signal-score');
 const {
   fetchQuote,
+  fetchQuotes,
   fetchKlines,
   fetchRawCloses,
   fetchTrends,
@@ -47,14 +50,13 @@ const {
   isTradingSession,
   shanghaiClock
 } = require('./trading-calendar');
-const {
-  isOfficialShareRetryDue,
-  nextOfficialShareRetryAt
-} = require('./official-share-retry');
+const { officialShareFetchAt } = require('./official-share-retry');
 
 const OFFICIAL_HISTORY_DAYS = 250;
 const OFFICIAL_FETCH_DAYS = OFFICIAL_HISTORY_DAYS + 1;
 const OFFICIAL_RECOVERY_DAYS = 10;
+const LAST_AUTO_SHARE_TARGET = 'lastAutomaticOfficialShareTarget';
+const SHARE_BACKFILL_CURSOR = 'officialShareBackfillCursor';
 const OFFICIAL_STATUS_HISTORY_DAYS = OFFICIAL_FETCH_DAYS;
 const OFFICIAL_RANGES = [20, 60, 250];
 const SSE_FETCH_CONCURRENCY = 4;
@@ -90,10 +92,16 @@ function snapshotToQuote(row) {
     turnoverRate: row.turnover_rate,
     shares: row.shares,
     marketValue: row.market_value,
+    quoteSource: row.quote_source || '东方财富',
     dataTime: row.data_time,
     capturedAt: row.captured_at,
     tradeDate: row.trade_date
   };
+}
+
+function quoteSourceUrl(code, source) {
+  const market = getMarket(code) === 1 ? 'sh' : 'sz';
+  return source === '腾讯财经' ? `https://gu.qq.com/${market}${code}` : `https://quote.eastmoney.com/${code}.html`;
 }
 
 function isOfficialShareSource(source) {
@@ -113,8 +121,10 @@ function calculateOfficialShareMetric({
   previous,
   expectedPreviousDate,
   price,
-  priceSource
+  priceSource,
+  shareAction
 }) {
+  const hasPrice = Number.isFinite(price) && price > 0;
   const base = {
     status: 'pending',
     currentShares: current?.shares ?? null,
@@ -123,9 +133,13 @@ function calculateOfficialShareMetric({
     previousDate: previous?.tradeDate ?? null,
     shareDelta: null,
     estimatedSubscription: null,
-    price: Number.isFinite(price) ? price : null,
-    priceSource: Number.isFinite(price) ? priceSource : null
+    price: hasPrice ? price : null,
+    priceSource: hasPrice ? priceSource : null,
+    gapReason: 'missing_share',
+    shareAction: shareAction ?? null
   };
+  const adjustmentKind = getShareAdjustmentKind(shareAction);
+  if (adjustmentKind) return { ...base, status: 'insufficient', gapReason: adjustmentKind };
   if (!current) return base;
   if (
     !Number.isFinite(current.shares) ||
@@ -138,14 +152,15 @@ function calculateOfficialShareMetric({
     !expectedPreviousDate ||
     previous.tradeDate !== expectedPreviousDate
   ) {
-    return { ...base, status: 'insufficient' };
+    return { ...base, status: 'insufficient', gapReason: 'missing_previous_share' };
   }
-  const shareDelta = current.shares - previous.shares;
+  const shareDelta = officialShareDelta(current.shares, previous.shares, shareAction);
   return {
     ...base,
     status: 'ready',
     shareDelta,
-    estimatedSubscription: Number.isFinite(price) ? shareDelta * price : null
+    estimatedSubscription: hasPrice ? shareDelta * price : null,
+    gapReason: hasPrice ? null : 'missing_price'
   };
 }
 
@@ -167,6 +182,7 @@ class MarketService {
   constructor({
     db,
     quoteProvider = fetchQuote,
+    quoteBatchProvider = null,
     klineProvider = fetchKlines,
     rawCloseProvider = fetchRawCloses,
     trendProvider = fetchTrends,
@@ -182,6 +198,7 @@ class MarketService {
   }) {
     this.db = db;
     this.quoteProvider = quoteProvider;
+    this.quoteBatchProvider = quoteBatchProvider;
     this.klineProvider = klineProvider;
     this.trendProvider = trendProvider;
     this.sseShareProvider = sseShareProvider;
@@ -343,8 +360,8 @@ class MarketService {
     const etf = this.getEtfConfig(code);
     if (!etf) return null;
     try {
-      const quote = await this.quoteProvider(etf);
-      if (quote?.timestamp) {
+      const quote = await this.quoteProvider(etf, this.getQuoteProviderOptions());
+      if (Number.isFinite(quote?.timestamp) && quote.timestamp > 0) {
         const capturedAt = this.now().toISOString();
         const tradeDate = tradeDateFromTimestamp(quote.timestamp);
         const saved = this.db.saveSnapshot(quote, tradeDate, capturedAt);
@@ -362,8 +379,9 @@ class MarketService {
     }
     try {
       const bars = await this.klineProvider(etf, 520);
-      this.db.upsertBars(code, bars);
+      this.db.upsertBars(code, bars, this.now().toISOString());
     } catch (error) {
+      if (error.rawCloses?.length) this.db.saveExtendedCloses(code, error.rawCloses);
       this.db.log('catalog', 'warning', `${code} 日线历史补抓失败：${error.message}`, this.now().toISOString());
     }
     await this.refreshIopv();
@@ -384,7 +402,7 @@ class MarketService {
       await this.refreshQuotes();
       await this.syncHistoricalBars({ force });
       try {
-        await this.syncOfficialShareHistory();
+        await this.retryPendingOfficialShares();
       } catch (error) {
         this.db.log('shares', 'error', `官方份额同步失败：${error.message}`, this.now().toISOString());
       }
@@ -496,6 +514,18 @@ class MarketService {
     return isTradingSession(date, this.getTradingCalendarStatus(date));
   }
 
+  getQuoteProviderOptions(now = this.now()) {
+    const calendar = this.getTradingCalendarStatus(now);
+    const clock = shanghaiClock(now);
+    const expectedTradeDate = calendar.isTradingDay && clock.minute >= '09:30'
+      ? clock.date : calendar.known ? this.db.getPreviousTradingDate(clock.date) : null;
+    return {
+      now: this.now,
+      expectedTradeDate,
+      maxAgeSeconds: isTradingSession(now, calendar) ? 180 : null
+    };
+  }
+
   async syncHistoricalBars(options = {}) {
     if (this.historySyncPromise) {
       if (!options.tradeDate) return this.historySyncPromise;
@@ -531,9 +561,10 @@ class MarketService {
     const results = await mapLimit(targets, 4, async (etf) => {
       try {
         const bars = await this.klineProvider(etf, 520);
-        if (bars.length) this.db.upsertBars(etf.code, bars);
+        if (bars.length) this.db.upsertBars(etf.code, bars, this.now().toISOString());
         return { code: etf.code, empty: !bars.length };
       } catch (error) {
+        if (error.rawCloses?.length) this.db.saveExtendedCloses(etf.code, error.rawCloses);
         return { code: etf.code, error: error.message };
       }
     });
@@ -595,18 +626,7 @@ class MarketService {
         } else {
           const history = await this.syncHistoricalBars({ tradeDate });
           status = history.status;
-          if (this.getOfficialShareTargetDate() === tradeDate) {
-            const shares = this.getOfficialShareSyncStatus();
-            const retry = isOfficialShareRetryDue(now, {
-              isTradingDay: calendar.isTradingDay,
-              lastAttemptAt: shares.lastAttemptAt
-            });
-            if (shares.needsRetry && retry) await this.syncOfficialShareHistory(tradeDate, { maxFetchDates: OFFICIAL_RECOVERY_DAYS });
-            const targetReady = Object.values(this.getOfficialShareSyncStatus().exchanges)
-              .every((exchange) => exchange.status === 'ready');
-            if (status === 'success' && !targetReady) status = 'pending';
-          }
-          message = `日线与官方份额 · ${tradeDate}`;
+          message = `日线 · ${tradeDate}`;
         }
       } catch (error) {
         status = 'error';
@@ -644,37 +664,55 @@ class MarketService {
   }
 
   async performQuoteRefresh() {
-    const capturedAt = this.now().toISOString();
-    this.db.startSyncTask('quotes', { attemptedAt: capturedAt });
+    const attemptedAt = this.now().toISOString();
+    this.db.startSyncTask('quotes', { attemptedAt });
     const enabledEtfs = this.getEnabledEtfs();
-    const results = await Promise.allSettled(
-      enabledEtfs.map((etf) => this.quoteProvider(etf))
-    );
+    const providerOptions = this.getQuoteProviderOptions(new Date(attemptedAt));
+    const batchQuotes = new Map();
+    if (this.quoteBatchProvider) {
+      try {
+        const quotes = await this.quoteBatchProvider(enabledEtfs, providerOptions);
+        for (const quote of quotes) batchQuotes.set(quote.code, quote);
+      } catch (error) {
+        this.db.log('quotes', 'error', `批量行情抓取失败：${error.message}；回退到单只行情`, attemptedAt);
+      }
+    }
+    const results = await mapLimit(enabledEtfs, 2, async (etf) => {
+      try {
+        const quote = batchQuotes.get(etf.code) || await this.quoteProvider(etf, providerOptions);
+        return { status: 'fulfilled', value: { quote, capturedAt: this.now().toISOString() } };
+      } catch (error) {
+        return { status: 'rejected', reason: error };
+      }
+    });
     let successCount = 0;
     const failures = [];
     results.forEach((result, index) => {
       const etf = enabledEtfs[index];
       let snapshotSaved = false;
       let error = result.reason?.message || '无有效时间戳';
-      if (result.status === 'fulfilled' && result.value?.timestamp) {
-        const quote = result.value;
-        const tradeDate = tradeDateFromTimestamp(quote.timestamp);
-        snapshotSaved = this.db.saveSnapshot(quote, tradeDate, capturedAt);
-        error = '行情来源时间早于已保存报价';
-        if (snapshotSaved && quote.shares !== null) {
-          this.db.saveShareHistory([{
-            code: quote.code,
-            tradeDate,
-            shares: quote.shares,
-            source: '行情快照'
-          }], capturedAt);
+      const { quote, capturedAt } = result.status === 'fulfilled' ? result.value : {};
+      if (Number.isFinite(quote?.timestamp) && quote.timestamp > 0) {
+        const dataTime = new Date(quote.timestamp * 1000);
+        if (Number.isFinite(dataTime.getTime())) {
+          const tradeDate = tradeDateFromTimestamp(quote.timestamp);
+          snapshotSaved = this.db.saveSnapshot(quote, tradeDate, capturedAt);
+          error = '行情来源时间异常或早于已保存报价';
+          if (snapshotSaved && quote.shares !== null) {
+            this.db.saveShareHistory([{
+              code: quote.code,
+              tradeDate,
+              shares: quote.shares,
+              source: '行情快照'
+            }], capturedAt);
+          }
         }
       }
       if (snapshotSaved) {
         successCount += 1;
         this.db.recordFetchStatus(etf.code, 'quote', {
           status: 'success',
-          attemptedAt: capturedAt,
+          attemptedAt,
           successAt: capturedAt,
           error: null
         });
@@ -682,7 +720,7 @@ class MarketService {
         failures.push(`${etf.code}: ${error}`);
         this.db.recordFetchStatus(etf.code, 'quote', {
           status: 'error',
-          attemptedAt: capturedAt,
+          attemptedAt,
           error
         });
       }
@@ -696,7 +734,7 @@ class MarketService {
       message: failures.length
         ? `${successCount}/${enabledEtfs.length} 行情成功`
         : `${enabledEtfs.length} 只 ETF 行情全部成功`,
-      attemptedAt: capturedAt
+      attemptedAt
     });
     this.db.log(
       'quotes',
@@ -704,7 +742,7 @@ class MarketService {
       failures.length
         ? `${successCount}/${enabledEtfs.length} 成功；${failures.join('；')}`
         : `更新 ${successCount}/${enabledEtfs.length}`,
-      capturedAt
+      this.now().toISOString()
     );
     try {
       await this.refreshIopv();
@@ -712,7 +750,7 @@ class MarketService {
       this.db.log('iopv', 'error', `IOPV 同步失败：${error.message}`, this.now().toISOString());
     }
     const summary = this.getSummary();
-    this.persistSummaryMetrics(summary, capturedAt);
+    this.persistSummaryMetrics(summary, summary.generatedAt);
     return summary;
   }
 
@@ -880,23 +918,28 @@ class MarketService {
 
   async syncOfficialShareHistory(tradeDate, {
     historyDays = OFFICIAL_FETCH_DAYS,
-    maxFetchDates = historyDays
+    maxFetchDates = historyDays,
+    taskKey = 'shares',
+    dates = null
   } = {}) {
     if (this.shareSyncPromise) {
       const result = await this.shareSyncPromise;
-      if (!tradeDate || result?.targetDate === tradeDate) return result;
-      return this.syncOfficialShareHistory(tradeDate, { historyDays, maxFetchDates });
+      if (taskKey === 'shares' && result?.taskKey === taskKey &&
+        (!tradeDate || result.targetDate === tradeDate)) return result;
+      return this.syncOfficialShareHistory(tradeDate, { historyDays, maxFetchDates, taskKey, dates });
     }
     this.shareSyncPromise = (async () => {
       try {
-        return await this.performOfficialShareSync(tradeDate, historyDays, maxFetchDates);
+        return await this.performOfficialShareSync(tradeDate, {
+          historyDays, maxFetchDates, taskKey, dates
+        });
       } catch (error) {
-        this.db.finishSyncTask('shares', {
+        this.db.finishSyncTask(taskKey, {
           status: 'error',
           message: `官方份额同步异常：${error.message}`,
           attemptedAt: this.now().toISOString()
         });
-        this.db.log('shares', 'error', `官方份额同步异常：${error.message}`, this.now().toISOString());
+        this.db.log(taskKey, 'error', `官方份额同步异常：${error.message}`, this.now().toISOString());
         throw error;
       }
     })();
@@ -943,16 +986,50 @@ class MarketService {
   }
 
   async retryPendingOfficialShares() {
-    const status = this.getOfficialShareSyncStatus();
-    if (!status?.needsRetry) return null;
-    const calendar = this.getTradingCalendarStatus();
-    if (!isOfficialShareRetryDue(this.now(), {
-      isTradingDay: Boolean(calendar?.isTradingDay),
-      lastAttemptAt: status.lastAttemptAt
-    })) {
-      return null;
+    const now = this.now();
+    const { date, minute } = shanghaiClock(now);
+    if (minute < '08:00' || this.shareSyncPromise) return null;
+    const quoteDate = this.latestQuoteTradeDate();
+    const previousQuoteDate = quoteDate && quoteDate < date ? quoteDate : null;
+    const targetDate = [this.db.getPreviousTradingDate(date), previousQuoteDate]
+      .filter(Boolean).sort().at(-1);
+    if (!targetDate) return null;
+    const daily = this.getDailyShareTask(targetDate);
+    const legacyAttempted = targetDate <= this.db.getMeta(LAST_AUTO_SHARE_TARGET);
+    let result = null;
+    if (!legacyAttempted && (!daily || daily.status === 'running')) {
+      result = await this.syncOfficialShareHistory(targetDate, {
+        taskKey: 'sharesDaily', dates: [targetDate]
+      });
     }
-    return this.syncRecentOfficialShareGaps();
+    const history = await this.resumeOfficialShareBackfill(targetDate);
+    return result || history;
+  }
+
+  getDailyShareTask(targetDate) {
+    const task = this.db.getSyncTask('sharesDaily');
+    return task?.targetDates.includes(targetDate) ? task : null;
+  }
+
+  async resumeOfficialShareBackfill(targetDate) {
+    if (this.shareSyncPromise) return null;
+    const [round, cursor] = (this.db.getMeta(SHARE_BACKFILL_CURSOR) || '').split(':');
+    if (round === targetDate && cursor === 'done') return null;
+    const dates = this.db.getRecentTradeDates(OFFICIAL_STATUS_HISTORY_DAYS, targetDate)
+      .filter((date) => date < targetDate && (round !== targetDate || date < cursor));
+    const etfs = this.getEnabledEtfs();
+    const sse = this.getShareCoverage('SSE', etfs.filter((etf) => getMarket(etf.code) === 1), dates);
+    const szse = this.getShareCoverage('SZSE', etfs.filter((etf) => getMarket(etf.code) === 0), dates);
+    const missingDates = dates.filter((date) => !sse.completed.has(date) || !szse.completed.has(date));
+    const batch = missingDates.slice(-OFFICIAL_RECOVERY_DAYS);
+    const next = missingDates.length > batch.length ? batch[0] : 'done';
+    try {
+      return batch.length ? await this.syncOfficialShareHistory(targetDate, {
+        taskKey: 'sharesHistory', dates: batch
+      }) : null;
+    } finally {
+      this.db.setMeta(SHARE_BACKFILL_CURSOR, `${targetDate}:${next}`);
+    }
   }
 
   getShareCoverage(exchange, etfs, dates) {
@@ -976,11 +1053,11 @@ class MarketService {
     return { expectedCodesByDate, completed };
   }
 
-  getOfficialShareSyncStatus(now = this.now()) {
-    const targetDate = this.getOfficialShareTargetDate(now);
+  getOfficialShareSyncStatus(now = this.now(), targetDate = this.getOfficialShareTargetDate(now)) {
     if (!targetDate) {
       return {
         state: 'unavailable',
+        scheduleState: 'unavailable',
         targetDate: null,
         message: '尚无行情交易日，无法检查官方份额',
         needsRetry: false,
@@ -997,7 +1074,9 @@ class MarketService {
         }
       };
     }
-    const task = this.db.getSyncTask('shares');
+    const dailyTask = this.getDailyShareTask(targetDate);
+    const manualTask = this.db.getSyncTask('shares');
+    const task = dailyTask || (manualTask?.targetDates.includes(targetDate) ? manualTask : null);
     const enabledEtfs = this.getEnabledEtfs();
     const exchanges = {};
     const historyDates = this.db.getRecentTradeDates(OFFICIAL_STATUS_HISTORY_DAYS, targetDate);
@@ -1055,17 +1134,27 @@ class MarketService {
       .filter(Boolean)
       .sort()
       .at(-1) || null;
-    const calendar = this.getTradingCalendarStatus(now);
     const needsRetry = state !== 'ready';
+    const autoBatchDone = Boolean(dailyTask && dailyTask.status !== 'running') ||
+      targetDate <= this.db.getMeta(LAST_AUTO_SHARE_TARGET);
+    const nextRetryAt = needsRetry && !autoBatchDone && dailyTask?.status !== 'running'
+      ? officialShareFetchAt(targetDate) : null;
+    const scheduleState = !targetWaiting ? 'ready'
+      : dailyTask?.status === 'running' ? 'running'
+        : targetFailed || dailyTask?.status === 'error' ? 'failed'
+          : autoBatchDone ? 'attempted' : 'scheduled';
+    const pendingMessage = scheduleState === 'running' ? '正在执行计划批次'
+      : autoBatchDone ? '本轮已抓取，缺口留待下批补抓' : '等待自动抓取';
     const message = state === 'failed'
-      ? `官方份额同步失败（${actualTotal}/${expectedTotal}），等待自动重试`
+      ? `官方份额同步失败（${actualTotal}/${expectedTotal}），${pendingMessage}`
       : state === 'waiting'
-        ? `交易所尚未返回完整份额（${actualTotal}/${expectedTotal}），等待自动重试`
+        ? `官方份额尚未齐全（${actualTotal}/${expectedTotal}），${pendingMessage}`
         : state === 'incomplete'
-          ? `最近 ${historyDates.length} 个交易日有 ${missingRecentDates.length} 日份额不完整，等待分批重试`
+          ? `最近 ${historyDates.length} 个交易日有 ${missingRecentDates.length} 日份额不完整，${pendingMessage}`
           : `${targetDate} 官方份额已完整（${actualTotal}/${expectedTotal}）`;
     return {
       state,
+      scheduleState,
       targetDate,
       latestOfficialDate: this.getActiveDataDates().officialShareDate,
       message,
@@ -1073,12 +1162,7 @@ class MarketService {
       lastAttemptAt,
       attemptCount: task?.retryCount || 0,
       retryCount: Math.max(0, (task?.retryCount || 0) - 1),
-      nextRetryAt: needsRetry
-        ? nextOfficialShareRetryAt(now, {
-          isTradingDay: Boolean(calendar?.isTradingDay),
-          lastAttemptAt
-        })
-        : null,
+      nextRetryAt,
       completedCount: actualTotal,
       expectedCount: expectedTotal,
       exchanges,
@@ -1099,16 +1183,16 @@ class MarketService {
     return [this.latestQuoteTradeDate(), calendarDate].filter(Boolean).sort().at(-1) || null;
   }
 
-  async performOfficialShareSync(tradeDate, historyDays, maxFetchDates) {
+  async performOfficialShareSync(tradeDate, { historyDays, maxFetchDates, taskKey, dates }) {
     const currentTradeDate = tradeDate || this.getOfficialShareTargetDate();
     if (!currentTradeDate) return null;
-    this.db.startSyncTask('shares', {
+    this.db.startSyncTask(taskKey, {
       targetDates: [currentTradeDate],
       attemptedAt: this.now().toISOString()
     });
     const previousTradeDate = this.db.getLatestBarDateBefore(currentTradeDate);
-    const tradeDates = this.db.getRecentTradeDates(historyDays, currentTradeDate);
-    if (!tradeDates.includes(currentTradeDate)) tradeDates.push(currentTradeDate);
+    const tradeDates = dates || this.db.getRecentTradeDates(historyDays, currentTradeDate);
+    if (!dates && !tradeDates.includes(currentTradeDate)) tradeDates.push(currentTradeDate);
     const requestedDates = [...new Set(tradeDates)].sort().slice(-historyDays);
     if (!requestedDates.length) return null;
     const enabledEtfs = this.getEnabledEtfs();
@@ -1126,7 +1210,7 @@ class MarketService {
       (date) => sseCompleted.has(date) && szseCompleted.has(date)
     );
     const missingDates = requestedDates.filter((date) => !completedDates.includes(date));
-    const syncStatus = this.getOfficialShareSyncStatus();
+    const syncStatus = this.getOfficialShareSyncStatus(this.now(), currentTradeDate);
     const status = !missingDates.length
       ? 'success'
       : syncStatus.state === 'waiting'
@@ -1135,14 +1219,14 @@ class MarketService {
           ? 'partial'
           : 'error';
     this.db.log(
-      'shares',
+      taskKey,
       status,
       failures.length
         ? `历史份额完成 ${completedDates.length}/${requestedDates.length} 个交易日，本次写入 ${entries.length} 条；${failures.join('；')}`
         : `历史份额完成 ${completedDates.length}/${requestedDates.length} 个交易日，本次写入 ${entries.length} 条官方份额`,
       this.now().toISOString()
     );
-    this.db.finishSyncTask('shares', {
+    this.db.finishSyncTask(taskKey, {
       status,
       lastSuccessDate: completedDates.at(-1) || null,
       failedDates: [...new Set([
@@ -1159,6 +1243,7 @@ class MarketService {
     return {
       tradeDate: previousTradeDate,
       targetDate: currentTradeDate,
+      taskKey,
       requestedDates,
       completedDates,
       entries,
@@ -1292,8 +1377,8 @@ class MarketService {
     };
   }
 
-  getShareWindowMetric({ history, bars, days, tradeDates }) {
-    const analysis = calculateShareWindow(history, bars, days, tradeDates);
+  getShareWindowMetric({ code, history, bars, days, tradeDates }) {
+    const analysis = calculateShareWindow(history, bars, days, tradeDates, code);
     const ready = analysis.estimatedDays === days;
     return {
       status: ready ? 'ready' : 'accumulating',
@@ -1326,6 +1411,7 @@ class MarketService {
       turnoverRate: null,
       shares: null,
       marketValue: null,
+      quoteSource: null,
       dataTime: null,
       capturedAt: null,
       tradeDate: null,
@@ -1427,16 +1513,20 @@ class MarketService {
         quote.code,
         quote.tradeDate
       );
-      const closeByDate = new Map(bars.filter((bar) => bar.rawClose > 0).map((bar) => [bar.date, bar.rawClose]));
+      const latestOfficial = officialHistory.at(-1) || null;
+      const closeDates = [quote.tradeDate, latestOfficial?.tradeDate, officialHistory[0]?.tradeDate].filter(Boolean).sort();
+      const closes = closeDates.length
+        ? this.db.readExtendedCloses(quote.code, closeDates[0], closeDates.at(-1)) : [];
+      const closeByDate = new Map(closes.map((bar) => [bar.date, bar]));
       const currentClose = closeByDate.get(quote.tradeDate);
       const currentMetric = calculateOfficialShareMetric({
         current: currentOfficialShare,
         previous: previousOfficialShare,
         expectedPreviousDate: recentTradeDates(quote.tradeDate).findLast((date) => date < quote.tradeDate),
-        price: currentClose,
-        priceSource: '东方财富不复权日线'
+        price: currentClose?.rawClose,
+        priceSource: `${currentClose?.rawCloseSource || '东方财富'}不复权日线`,
+        shareAction: getOfficialShareAction(quote.code, quote.tradeDate)
       });
-      const latestOfficial = officialHistory.at(-1) || null;
       const latestPreviousOfficial = latestOfficial
         ? this.db.getPreviousOfficialShareRecord(quote.code, latestOfficial.tradeDate)
         : null;
@@ -1448,21 +1538,24 @@ class MarketService {
         expectedPreviousDate: latestOfficial
           ? officialTradeDates.findLast((date) => date < latestOfficial.tradeDate)
           : null,
-        price: latestClose,
-        priceSource: '东方财富不复权日线'
+        price: latestClose?.rawClose,
+        priceSource: `${latestClose?.rawCloseSource || '东方财富'}不复权日线`,
+        shareAction: getOfficialShareAction(quote.code, latestOfficial?.tradeDate)
       });
-      const shareStreak = calculateShareStreak(officialHistory, officialTradeDates);
+      const shareStreak = calculateShareStreak(officialHistory, officialTradeDates, quote.code);
       const expectedIopvDate = [quoteAsOfDate, bars.at(-1)?.date].filter(Boolean).sort().at(-1) || null;
       const iopv = this.getCurrentIopv(quote.code, expectedIopvDate);
       const shareWindow5d = this.getShareWindowMetric({
+        code: quote.code,
         history: officialHistory,
-        bars,
+        bars: closes,
         days: 5,
         tradeDates: officialTradeDates
       });
       const shareWindow20d = this.getShareWindowMetric({
+        code: quote.code,
         history: officialHistory,
-        bars,
+        bars: closes,
         days: 20,
         tradeDates: officialTradeDates
       });
@@ -1488,7 +1581,9 @@ class MarketService {
           previousOfficialShares: currentMetric.previousShares,
           previousOfficialShareDate: currentMetric.previousDate,
           price: currentMetric.price,
-          priceSource: currentMetric.priceSource
+          priceSource: currentMetric.priceSource,
+          gapReason: currentMetric.gapReason,
+          shareAction: currentMetric.shareAction
         },
         volumeRatio: ratio,
         previousVolumeRatio: previousRatio,
@@ -1507,6 +1602,8 @@ class MarketService {
         shareDelta: currentMetric.shareDelta,
         estimatedSubscription: currentMetric.estimatedSubscription,
         shareMetricStatus: currentMetric.status,
+        shareMetricGapReason: currentMetric.gapReason,
+        shareAction: currentMetric.shareAction,
         shareMetricPrice: currentMetric.price,
         shareMetricPriceSource: currentMetric.priceSource,
         officialShareDate: latestOfficial?.tradeDate || null,
@@ -1524,6 +1621,8 @@ class MarketService {
         latestOfficialPreviousSource: latestPreviousOfficial?.source || null,
         latestOfficialEstimatedSubscription: latestMetric.estimatedSubscription,
         latestOfficialMetricStatus: latestMetric.status,
+        latestOfficialMetricGapReason: latestMetric.gapReason,
+        latestOfficialShareAction: latestMetric.shareAction,
         latestOfficialMetricPrice: latestMetric.price,
         latestOfficialMetricPriceSource: latestMetric.priceSource,
         estimatedFundSize: Number.isFinite(quote.marketValue)
@@ -1569,7 +1668,7 @@ class MarketService {
         historyStatus,
         historyDays: officialHistory.length,
         barHistoryDays: bars.length,
-        sourceUrl: `https://quote.eastmoney.com/${quote.code}.html`
+        sourceUrl: quoteSourceUrl(quote.code, quote.quoteSource)
       };
     });
     const isCurrentQuote = (row) => row.tradeDate === quoteAsOfDate && !row.isStale;
@@ -1670,7 +1769,7 @@ class MarketService {
     const ageSeconds = Number.isFinite(observedMs)
       ? Math.max(0, Math.floor((now.getTime() - observedMs) / 1000))
       : null;
-    const failedAttempt = fetchStatus?.status === 'error';
+    const refreshFailed = fetchStatus?.status === 'error';
     const behindLatest = Boolean(
       row.tradeDate &&
       latestQuoteDate &&
@@ -1681,24 +1780,23 @@ class MarketService {
       ageSeconds > 3 * 60;
     const generalStale = !calendar.known && Number.isFinite(ageSeconds) &&
       ageSeconds > 72 * 60 * 60;
-    const isStale = !row.dataTime || failedAttempt || behindLatest ||
-      intradayStale || generalStale;
+    const isStale = !row.dataTime || behindLatest || intradayStale || generalStale;
+    const refreshWarning = refreshFailed && row.dataTime && !isStale
+      ? `最近抓取失败：${fetchStatus.lastError || '未知错误'}；显示最近成功报价`
+      : null;
     const reasons = [
       !row.dataTime ? '缺少行情数据时间' : null,
-      failedAttempt ? `最近抓取失败：${fetchStatus.lastError || '未知错误'}` : null,
+      refreshFailed ? `最近抓取失败：${fetchStatus.lastError || '未知错误'}` : null,
       behindLatest ? `行情日期早于全池最新交易日 ${latestQuoteDate}` : null,
       intradayStale ? '盘中行情超过 3 分钟未更新' : null,
       generalStale ? '行情超过 72 小时未更新' : null
     ].filter(Boolean);
     return {
-      capturedAt: row.capturedAt || fetchStatus?.lastAttemptAt || null,
+      capturedAt: row.capturedAt || fetchStatus?.lastSuccessAt || fetchStatus?.lastAttemptAt || null,
       dataTime: row.dataTime || null,
-      quoteStatus: !row.dataTime
-        ? 'missing'
-        : failedAttempt
-          ? 'error'
-          : isStale ? 'stale' : 'fresh',
-      staleness: reasons[0] || '正常',
+      quoteStatus: !row.dataTime ? 'missing' : isStale ? 'stale' : 'fresh',
+      refreshWarning,
+      staleness: refreshWarning || reasons[0] || '正常',
       stalenessSeconds: ageSeconds,
       isStale,
       quoteAttemptedAt: fetchStatus?.lastAttemptAt || null,
@@ -1711,6 +1809,9 @@ class MarketService {
     const tasks = Object.fromEntries(
       this.db.getSyncTasks().filter((task) => task.key !== 'backtest').map((task) => [task.key, task])
     );
+    const recentShareTask = [tasks.shares, tasks.sharesDaily, tasks.sharesHistory].filter(Boolean)
+      .sort((left, right) => right.lastAttemptAt.localeCompare(left.lastAttemptAt))[0];
+    if (recentShareTask) tasks.shares = { ...recentShareTask, key: 'shares' };
     const calendar = this.getTradingCalendarStatus();
     const etfs = this.getEnabledEtfs().map((etf) => {
       const item = this.db.getEtfDataDates(etf.code);
@@ -1778,14 +1879,15 @@ class MarketService {
       code,
       Math.max(...OFFICIAL_RANGES) + 1
     );
-    const bars = this.db.getBars(code, 520);
     const latestOfficial = history.at(-1) || null;
     const officialTradeDates = latestOfficial
       ? this.db.getRecentTradeDates(OFFICIAL_FETCH_DAYS, latestOfficial.tradeDate)
       : [];
+    const closes = officialTradeDates.length
+      ? this.db.readExtendedCloses(code, officialTradeDates[0], officialTradeDates.at(-1)) : [];
     const ranges = Object.fromEntries(OFFICIAL_RANGES.map((days) => {
       const analysis = calculateExtendedRange({
-        code, selectedDays: days, shares: history, closes: bars,
+        code, selectedDays: days, shares: history, closes,
         dates: officialTradeDates.slice(-(days + 1)), calendarComplete: true
       });
       const missingDates = analysis.points.filter((point) => point.shares === null).map((point) => point.tradeDate);
@@ -1827,7 +1929,7 @@ class MarketService {
       note: history.length
         ? '份额数据取交易所官方接口；缺失日期不补值，较晚上市的 ETF 仅展示实际上线后的官方记录。'
         : '官方接口暂未返回该 ETF 的份额记录，不使用模拟值补齐。',
-      streak: calculateShareStreak(history, officialTradeDates),
+      streak: calculateShareStreak(history, officialTradeDates, code),
       range: ranges[selectedDays] || ranges[OFFICIAL_HISTORY_DAYS],
       ranges
     };

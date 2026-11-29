@@ -44,17 +44,19 @@ if ($needsRestart) {
   & (Join-Path $PSScriptRoot 'stop-dashboard.ps1')
   $stopped = $false
   for ($attempt = 0; $attempt -lt 20; $attempt++) {
-    try {
-      $null = Invoke-RestMethod -Uri "$dashboardUrl/api/health" -TimeoutSec 1
-      Start-Sleep -Milliseconds 250
-    } catch {
+    if (-not (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 37821 -State Listen -ErrorAction SilentlyContinue)) {
       $stopped = $true
       break
     }
+    Start-Sleep -Milliseconds 250
   }
   if (-not $stopped) {
     throw 'The outdated ETF dashboard did not stop before the restart window ended.'
   }
+}
+
+if (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 37821 -State Listen -ErrorAction SilentlyContinue) {
+  throw 'Port 37821 is occupied by a process that could not be verified as this ETF dashboard.'
 }
 
 Start-Process `

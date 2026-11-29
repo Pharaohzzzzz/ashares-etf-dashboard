@@ -9,14 +9,19 @@ const TASK_STATUS_LABELS = {
 const COLUMN_STORAGE_KEY = 'etf-dashboard-columns-v1';
 const DENSITY_STORAGE_KEY = 'etf-dashboard-density-v1';
 const SHARE_RANGES = [[20, '20日'], [60, '60日'], [250, '250日'], [750, '约3年'], [1250, '约5年'], ['all', '全部可得']];
+const SHARE_EVENT_LABELS = {
+  share_split: '份额拆分',
+  share_merge: '份额合并',
+  share_conversion: '份额折算'
+};
 const SHARE_ESTIMATE_GAPS = {
   baseline: '首个官方份额作为期初基准',
   missing_share: '缺少当日官方份额',
   missing_previous_share: '缺少前一交易日官方份额',
-  missing_price: '缺少同日不复权收盘价',
-  share_split: '公告确认份额拆分或折算，当日估算留空'
+  missing_price: '缺少同日不复权收盘价'
 };
 const COLUMN_DEFAULTS = {
+  indexValuation: true,
   estimatedSubscription5d: false,
   estimatedSubscription20d: false,
   shareStreakDays: false,
@@ -25,7 +30,8 @@ const COLUMN_DEFAULTS = {
   turnoverRate: false,
   sharePercentile: false,
   marketValue: false,
-  volatility20d: false
+  volatility20d: false,
+  researchScore: false
 };
 
 function loadColumnVisibility() {
@@ -51,6 +57,7 @@ function loadDensity() {
 const state = {
   summary: null,
   rows: [],
+  indexValuations: {},
   category: '全部',
   search: '',
   sortKey: null,
@@ -77,9 +84,14 @@ const state = {
 };
 
 const elements = {
-  heroTitle: document.querySelector('#heroTitle'),
-  heroCopy: document.querySelector('#heroCopy'),
+  overviewDate: document.querySelector('#overviewDate'),
   monitorEyebrow: document.querySelector('#monitorEyebrow'),
+  breadthCoverage: document.querySelector('#breadthCoverage'),
+  breadth: [
+    { count: document.querySelector('#breadthUp'), bar: document.querySelector('#breadthUpBar') },
+    { count: document.querySelector('#breadthFlat'), bar: document.querySelector('#breadthFlatBar') },
+    { count: document.querySelector('#breadthDown'), bar: document.querySelector('#breadthDownBar') }
+  ],
   monitorCountFoot: document.querySelector('#monitorCountFoot'),
   marketStatus: document.querySelector('#marketStatus'),
   marketStatusText: document.querySelector('#marketStatusText'),
@@ -92,11 +104,9 @@ const elements = {
   volumeUpFoot: document.querySelector('#volumeUpFoot'),
   shareUpCount: document.querySelector('#shareUpCount'),
   shareUpFoot: document.querySelector('#shareUpFoot'),
-  compositeCount: document.querySelector('#compositeCount'),
-  resonanceHint: document.querySelector('#resonanceHint'),
-  signalBoard: document.querySelector('#signalBoard'),
-  closingSummary: document.querySelector('#closingSummary'),
-  scoreBoardAsOf: document.querySelector('#scoreBoardAsOf'),
+  shareNextFetch: document.querySelector('#shareNextFetch'),
+  officialCoverage: document.querySelector('#officialCoverage'),
+  officialCoverageDate: document.querySelector('#officialCoverageDate'),
   categoryTabs: document.querySelector('#categoryTabs'),
   resultCount: document.querySelector('#resultCount'),
   searchInput: document.querySelector('#searchInput'),
@@ -140,25 +150,25 @@ const pageMain = document.querySelector('main');
 const pageHeader = document.querySelector('.site-header');
 
 const toneColors = {
-  broad: '#5c8ee6',
-  growth: '#7b89ad',
-  tech: '#628f9d',
-  finance: '#9d8965',
-  health: '#947a94',
-  hk: '#987466'
+  broad: '#79adff',
+  growth: '#b19aeb',
+  tech: '#61c4ca',
+  finance: '#d8ba7e',
+  health: '#ce96bd',
+  hk: '#d99a76'
 };
 
 const CHART_COLORS = {
-  primary: '#6f9cec',
-  reference: '#aeb7c2',
-  secondary: '#7896a4',
-  axisLine: '#313842',
-  axisLabel: '#7f8b98',
+  primary: '#79adff',
+  reference: '#c0cce0',
+  secondary: '#61c4ca',
+  axisLine: '#2c4059',
+  axisLabel: '#91a5c0',
   gridLine: 'rgba(173,185,199,0.09)',
   zeroLine: 'rgba(173,185,199,0.3)',
-  tooltipBg: '#15191f',
-  tooltipBorder: '#3a4350',
-  tooltipText: '#d9e0e8'
+  tooltipBg: '#13233a',
+  tooltipBorder: '#365273',
+  tooltipText: '#e6efff'
 };
 
 const formatter = {
@@ -244,46 +254,61 @@ function hasApiVersionMismatch(summary = state.summary) {
   return Boolean(summary && summary.apiVersion !== EXPECTED_API_VERSION);
 }
 
-function shareMetricStatusLabel(status) {
+function confirmedShareEventKind(action, gapReason) {
+  if (action && action.status !== 'confirmed') return null;
+  const kind = action?.kind || gapReason;
+  return Object.hasOwn(SHARE_EVENT_LABELS, kind) ? kind : null;
+}
+
+function shareEstimateGapText(gapReason, action) {
+  const kind = confirmedShareEventKind(action, gapReason);
+  if (kind) return `公告确认${SHARE_EVENT_LABELS[kind]}，当日估算留空`;
+  const missing = SHARE_ESTIMATE_GAPS[gapReason];
+  if (action && action.status !== 'confirmed' && Object.hasOwn(SHARE_EVENT_LABELS, action.kind)) {
+    return [missing, `${SHARE_EVENT_LABELS[action.kind]}待核对`].filter(Boolean).join(' · ');
+  }
+  return missing;
+}
+
+function shareMetricStatusLabel(status, gapReason = null, tradeDate = null) {
   if (hasApiVersionMismatch()) return '后台版本过旧';
+  if (Object.hasOwn(SHARE_EVENT_LABELS, gapReason)) return SHARE_EVENT_LABELS[gapReason];
   if (status === 'ready') return '官方日终';
-  if (status === 'pending') return '待官方发布';
+  if (status === 'pending') {
+    const sync = state.summary?.shareSyncStatus;
+    if (tradeDate && sync?.targetDate === tradeDate) {
+      return {
+        scheduled: '待计划抓取',
+        running: '正在抓取',
+        attempted: '本轮尚未齐',
+        failed: '同步失败'
+      }[sync.scheduleState] || '待官方发布';
+    }
+    return '待官方发布';
+  }
   if (status === 'insufficient') return '历史不完整';
   if (status === 'accumulating') return '历史积累中';
   return '同步状态缺失';
 }
 
-function latestOfficialMetricNote(row) {
+function tableShareMetric(row, field) {
   if (hasApiVersionMismatch()) {
-    return '旧后台未返回最近官方日状态，请安全重启后台';
+    return { value: null, date: null, note: '后台版本过旧' };
   }
-  if (row.latestOfficialMetricStatus !== 'ready' || !row.latestOfficialShareDeltaDate) {
-    if (row.latestOfficialMetricStatus === 'insufficient') {
-      return '最近官方日缺少前一交易日记录，历史不完整';
-    }
-    return row.officialShareDate
-      ? `${row.officialShareDate} 最近官方日指标尚未就绪`
-      : '最近官方日等待交易所发布';
+  if (row.shareMetricStatus === 'pending') {
+    const value = field === 'shareDelta' ? row.latestOfficialShareDelta : row.latestOfficialEstimatedSubscription;
+    return {
+      date: row.latestOfficialShareDeltaDate || row.officialShareDate,
+      value: row.latestOfficialMetricStatus === 'ready' && row.latestOfficialShareDeltaDate ? value ?? null : null,
+      note: shareEstimateGapText(row.latestOfficialMetricGapReason, row.latestOfficialShareAction)
+    };
   }
-  return `最近官方日，截至 ${row.latestOfficialShareDeltaDate} · 官方日终 ${formatter.signedShares(row.latestOfficialShareDelta)}`;
-}
-
-function latestOfficialSubscriptionNote(row) {
-  if (hasApiVersionMismatch()) {
-    return '旧后台未返回最近官方日状态，请安全重启后台';
-  }
-  if (row.latestOfficialMetricStatus !== 'ready' || !row.latestOfficialShareDeltaDate) {
-    if (row.latestOfficialMetricStatus === 'insufficient') {
-      return '最近官方日缺少前一交易日记录，历史不完整';
-    }
-    return row.officialShareDate
-      ? `${row.officialShareDate} 最近官方日指标尚未就绪`
-      : '最近官方日等待交易所发布';
-  }
-  if (!Number.isFinite(row.latestOfficialEstimatedSubscription)) {
-    return `最近官方日，截至 ${row.latestOfficialShareDeltaDate} · 缺少同日价格`;
-  }
-  return `最近官方日，截至 ${row.latestOfficialShareDeltaDate} · ${formatter.signedAmount(row.latestOfficialEstimatedSubscription)}`;
+  return {
+    date: row.currentDayShareMetrics?.officialShareDate || row.officialShareDate ||
+      (row.shareMetricStatus === 'ready' ? row.tradeDate : null),
+    value: row.shareMetricStatus === 'ready' ? row[field] ?? null : null,
+    note: shareEstimateGapText(row.shareMetricGapReason, row.shareAction)
+  };
 }
 
 function createElement(tag, className, text) {
@@ -310,7 +335,7 @@ function applyColumnSettings({ persist = false } = {}) {
 }
 
 function visibleColumnCount() {
-  return 11 + Object.values(state.columnVisibility).filter(Boolean).length;
+  return document.querySelectorAll('#tablePanel thead th:not([hidden])').length;
 }
 
 function createColumnCell(column) {
@@ -343,6 +368,16 @@ async function fetchJson(url, options) {
   const body = await response.json();
   if (!response.ok) throw new Error(body.error?.message || body.error || `HTTP ${response.status}`);
   return body;
+}
+
+async function loadIndexValuations() {
+  try {
+    const { byEtf } = await fetchJson('/api/index-valuations');
+    state.indexValuations = byEtf;
+    if (state.rows.length && state.columnVisibility.indexValuation) renderTable();
+  } catch {
+    // Keep the last valuation snapshot if the independent request fails.
+  }
 }
 
 async function loadSummary({ silent = false } = {}) {
@@ -392,7 +427,7 @@ async function refreshData(kind = 'all') {
 }
 
 function refreshResultText(summary, kind) {
-  const taskKeys = kind === 'all' ? ['quotes', 'iopv', 'shares'] : [kind];
+  const taskKeys = kind === 'all' ? ['quotes', 'iopv', 'shares'] : kind === 'quotes' ? ['quotes', 'iopv'] : [kind];
   return taskKeys.map((key) => {
     const state = key === 'shares' ? summary.shareSyncStatus?.state : summary.dataStatus?.tasks?.[key]?.status;
     return `${DATA_TASK_LABELS[key]} ${TASK_STATUS_LABELS[state] || '状态待确认'}`;
@@ -451,7 +486,10 @@ function renderSummary() {
   const monitorCount = summary.monitorCount ?? state.rows.length;
   const quoteDate = summary.quoteAsOfDate || summary.dataStatus?.dates?.quoteDate;
   const amountCount = summary.amountCoverage?.available ?? 0;
-  elements.monitorEyebrow.textContent = `${monitorCount} 只监控 ETF · 公开行情监测`;
+  const quoteRows = state.rows.filter((row) => quoteDate && row.tradeDate === quoteDate && !row.isStale);
+  elements.overviewDate.textContent = quoteDate ? `${quoteDate} 行情` : '等待行情';
+  elements.monitorEyebrow.textContent = `监控 ${monitorCount} 只沪深 ETF`;
+  renderBreadth(quoteRows, monitorCount);
   elements.monitorCountFoot.textContent = quoteDate
     ? `${quoteDate} · ${amountCount}/${monitorCount} 只有效`
     : '等待行情覆盖数据';
@@ -462,19 +500,29 @@ function renderSummary() {
   }
   elements.totalAmount.textContent = formatter.amount(summary.totalAmount);
   elements.volumeUpCount.textContent = summary.volumeUpCount ?? 0;
-  elements.compositeCount.textContent = summary.scoreSignalCount ?? 0;
   const shareCounts = summary.shareMetricStatusCounts || {};
   const readyShareCount = shareCounts.ready || 0;
   const pendingShareCount = shareCounts.pending || 0;
+  const incompleteShareCount = shareCounts.insufficient || 0;
+  elements.officialCoverage.textContent = summary.shareMetricStatusCounts ? `${readyShareCount}/${monitorCount}` : '—';
+  elements.officialCoverageDate.textContent = quoteDate ? `${quoteDate} · 当日指标可用` : '等待行情日期';
   elements.shareUpCount.classList.toggle('is-status', readyShareCount === 0);
   const shareSyncState = summary.shareSyncStatus?.state;
+  const nextShareFetch = summary.shareSyncStatus?.nextRetryAt;
+  elements.shareNextFetch.hidden = hasApiVersionMismatch() || !nextShareFetch;
+  elements.shareNextFetch.textContent = nextShareFetch ? `下次抓取 ${formatter.time(nextShareFetch)}` : '';
   if (hasApiVersionMismatch()) {
     elements.shareUpCount.textContent = '后台版本过旧';
     elements.shareUpFoot.textContent = '旧后台未返回官方份额状态，请安全重启';
   } else if (readyShareCount > 0) {
     elements.shareUpCount.textContent = summary.shareUpCount ?? 0;
-    const pendingNote = pendingShareCount > 0 ? ` · ${pendingShareCount} 只待发布` : '';
-    elements.shareUpFoot.textContent = `${summary.shareUpAsOfDate || '--'} 官方日终 · ${readyShareCount}/${state.rows.length} 只已发布${pendingNote}`;
+    const coverage = [
+      `${summary.shareUpAsOfDate || '--'} 官方日终`,
+      `${readyShareCount}/${monitorCount} 只可估算`,
+      pendingShareCount ? `${pendingShareCount} 只等份额` : null,
+      incompleteShareCount ? `${incompleteShareCount} 只需查证` : null
+    ];
+    elements.shareUpFoot.textContent = coverage.filter(Boolean).join(' · ');
   } else if (shareSyncState === 'failed') {
     elements.shareUpCount.textContent = '同步失败';
     elements.shareUpFoot.textContent = summary.shareSyncStatus.message;
@@ -482,114 +530,136 @@ function renderSummary() {
     elements.shareUpCount.textContent = '历史不完整';
     elements.shareUpFoot.textContent = summary.shareSyncStatus.message;
   } else if (pendingShareCount > 0) {
-    elements.shareUpCount.textContent = '待官方发布';
+    elements.shareUpCount.textContent = shareMetricStatusLabel('pending', null, quoteDate);
     elements.shareUpFoot.textContent = summary.latestOfficialShareUpAsOfDate
       ? `最近官方日，截至 ${summary.latestOfficialShareUpAsOfDate} · ${summary.latestOfficialShareUpCount || 0} 只净申购`
       : '交易所官方份额尚未发布';
+  } else if (incompleteShareCount > 0) {
+    elements.shareUpCount.textContent = '当日指标不完整';
+    elements.shareUpFoot.textContent = `${incompleteShareCount} 只涉及历史缺口或份额事件，可查看数据证据`;
   } else {
     elements.shareUpCount.textContent = '同步状态缺失';
     elements.shareUpFoot.textContent = summary.shareSyncStatus?.message || '后台未返回官方份额同步状态';
   }
-  const latestScoreDate = summary.scoreAsOfDate ?? state.rows.map((row) => row.scoreDate).filter(Boolean).sort().at(-1);
-  const scoredRows = state.rows.filter((row) => latestScoreDate && row.scoreDate === latestScoreDate);
-  elements.scoreBoardAsOf.textContent = latestScoreDate
-    ? `评分基于 ${latestScoreDate} · 非实时`
-    : '评分暂不可用';
-  const highCount = scoredRows.filter((row) => row.scoreLevel?.key === 'high').length;
-  const activeCount = scoredRows.filter((row) => row.scoreLevel?.key === 'active').length;
-  elements.resonanceHint.textContent = latestScoreDate
-    ? `评分日 ${latestScoreDate} · ${activeCount} 只活跃 · ${highCount} 只高强度`
-    : '等待最近完整评分日';
   elements.dataTime.textContent = formatter.time(summary.dataTime);
   elements.generatedTime.textContent = summary.capturedAt
     ? `抓取于 ${formatter.fullTime(summary.capturedAt)}`
     : `页面更新 ${formatter.fullTime(summary.generatedAt)}`;
   updateMarketStatus();
-  renderSignalBoard(scoredRows);
-  renderClosingSummary(quoteDate);
   renderCategoryTabs();
   renderLogs();
   renderDataStatus();
 }
 
-function renderSignalBoard(scoredRows) {
-  const focusedCode = elements.signalBoard.contains(document.activeElement)
-    ? document.activeElement.dataset.etfCode
-    : null;
-  elements.signalBoard.replaceChildren();
-  const candidates = scoredRows.filter((row) => row.scoreSignal)
-    .sort((left, right) => right.score - left.score || left.code.localeCompare(right.code))
-    .slice(0, 4);
-  if (!candidates.length) {
-    elements.signalBoard.append(createElement('div', 'signal-empty', '最近完整评分日没有达到 40 分的异动信号'));
-    return;
-  }
-  for (const row of candidates) {
-    const card = createElement('article', 'signal-card');
-    card.tabIndex = 0;
-    card.dataset.etfCode = row.code;
-    card.setAttribute('role', 'button');
-    card.setAttribute('aria-label', `查看 ${row.name} 详情`);
-    const top = createElement('div', 'signal-card-top');
-    const titles = createElement('div');
-    titles.append(
-      createElement('span', 'signal-code', row.code),
-      createElement('h4', '', row.name)
-    );
-    const scoredChange = row.scoreChangePercent ?? (row.tradeDate === row.scoreDate ? row.changePercent : null);
-    const scoredRatio = row.scoreVolumeRatio ?? (row.tradeDate === row.scoreDate ? row.volumeRatio : null);
-    const change = createElement(
-      'span',
-      directionClass(scoredChange),
-      formatter.percentDirect(scoredChange)
-    );
-    top.append(titles, change);
-    const value = createElement('div', 'score-card-line');
-    const score = createScorePill(row);
-    value.append(score, createElement(
-      'span',
-      'score-reason',
-      row.scoreReasons?.slice(0, 2).join(' · ') || '查看评分贡献'
-    ));
-    const tags = createElement('div', 'tag-row');
-    tags.style.justifyContent = 'flex-start';
-    tags.style.margin = '9px 0 0';
-    tags.append(createElement(
-      'span',
-      'tag',
-      `量比 ${formatter.ratio(scoredRatio)} · ${row.scoreDate}`
-    ));
-    card.append(top, value, tags);
-    card.addEventListener('click', () => openDetail(row.code));
-    card.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        openDetail(row.code);
-      }
-    });
-    elements.signalBoard.append(card);
-  }
-  if (focusedCode) elements.signalBoard.querySelector(`[data-etf-code="${focusedCode}"]`)?.focus({ preventScroll: true });
+function renderBreadth(rows, monitorCount) {
+  const moves = rows.map((row) => row.changePercent).filter(Number.isFinite);
+  const up = moves.filter((move) => move > 0).length;
+  const down = moves.filter((move) => move < 0).length;
+  const counts = [up, moves.length - up - down, down];
+  elements.breadthCoverage.textContent = `${moves.length}/${monitorCount} 只有效`;
+  elements.breadth.forEach(({ count, bar }, index) => {
+    count.textContent = moves.length ? counts[index] : '—';
+    bar.style.flexGrow = counts[index];
+  });
 }
 
-function renderClosingSummary(quoteDate) {
-  const summary = state.summary;
-  elements.closingSummary.hidden = summary.marketPhase !== 'closed' || !quoteDate;
-  if (elements.closingSummary.hidden) return;
-  const rows = state.rows.filter((row) => row.tradeDate === quoteDate && !row.isStale);
-  const topVolume = rows.filter((row) => Number.isFinite(row.volumeRatio))
-    .sort((left, right) => right.volumeRatio - left.volumeRatio)[0];
-  const topFlow = rows.filter((row) => Number.isFinite(row.estimatedSubscription))
-    .sort((left, right) => Math.abs(right.estimatedSubscription) - Math.abs(left.estimatedSubscription))[0];
-  elements.closingSummary.textContent = [
-    `${quoteDate} 盘后摘要`,
-    `有效行情 ${rows.length}/${state.rows.length}`,
-    topVolume ? `最高量比 ${topVolume.name} ${formatter.ratio(topVolume.volumeRatio)}` : '量比待积累',
-    topFlow
-      ? `申赎变动最大 ${topFlow.name} ${formatter.signedAmount(topFlow.estimatedSubscription)}（官方份额估算）`
-      : '官方申赎估算待齐',
-    summary.scoreAsOfDate === quoteDate ? `评分 ≥ 40 有 ${summary.scoreSignalCount} 只` : '当日评分待齐'
-  ].join(' · ');
+const EVIDENCE_STATUS_LABELS = {
+  ready: '已核对', valid: '已取得', success: '已取得', closed: '收盘数据', fresh: '已取得',
+  pending: '待更新', waiting: '待更新', scheduled: '等待计划抓取', unpublished: '尚未发布',
+  unavailable: '暂无数据', missing: '缺少数据', insufficient: '历史不完整',
+  invalid: '数据不可用', stale: '数据过期', conflict: '来源冲突',
+  failed: '读取失败', error: '读取失败', partial: '部分可用',
+  ...SHARE_EVENT_LABELS, split: '份额拆分', corporate_action: '基金份额事件'
+};
+
+function evidenceTime(value) {
+  return value && Number.isFinite(new Date(value).getTime()) ? formatter.fullTime(value) : null;
+}
+
+function safeSourceLink(url, label) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+    const link = createElement('a', 'source-link', label);
+    link.href = parsed.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return link;
+  } catch {
+    return null;
+  }
+}
+
+function evidenceLine(title, evidence, extras = {}) {
+  const item = createElement('div', 'review-evidence-item');
+  item.append(createElement('dt', '', title));
+  const value = createElement('dd');
+  const status = evidence?.status;
+  const event = extras.shareEvent;
+  const eventStatus = event && Object.hasOwn(SHARE_EVENT_LABELS, event.kind)
+    ? `${SHARE_EVENT_LABELS[event.kind]}${event.status === 'confirmed' ? '已核对' : '待核对'}` : null;
+  const fetched = evidenceTime(evidence?.fetchedAt);
+  const scheduled = evidenceTime(extras.nextFetchAt);
+  const coverage = evidence?.coverage;
+  const coverageText = typeof coverage === 'string' || typeof coverage === 'number' ? coverage
+    : Number.isFinite(coverage?.available) && Number.isFinite(coverage?.total)
+      ? `${coverage.available}/${coverage.total}` : null;
+  const fields = [
+    eventStatus || (Object.hasOwn(SHARE_EVENT_LABELS, evidence?.gapReason)
+      ? SHARE_EVENT_LABELS[evidence.gapReason] : EVIDENCE_STATUS_LABELS[status]),
+    evidence?.source,
+    evidence?.tradeDate ? `数据日 ${evidence.tradeDate}` : null,
+    evidence?.dataTime ? `来源时间 ${evidence.dataTime}` : null,
+    fetched ? `取得于 ${fetched}` : null,
+    coverageText === null ? null : `覆盖 ${coverageText}`,
+    scheduled ? `计划抓取 ${scheduled}` : null,
+    evidence?.message
+  ].filter(Boolean);
+  value.append(createElement('span', '', fields.join(' · ') || '暂无同日证据'));
+  const link = safeSourceLink(evidence?.sourceUrl, '查看来源');
+  if (link) value.append(link);
+  item.append(value);
+  return item;
+}
+
+function createReviewEvidence(evidence, shareSchedule = null, selectedGroup = null, shareEvent = null) {
+  const details = createElement('details', 'review-disclosure');
+  details.append(createElement('summary', '', '数据证据'));
+  const list = createElement('dl', 'review-evidence');
+  for (const [key, title] of [['quote', '量价'], ['shares', '官方份额／净申赎'], ['premium', '折溢价']]) {
+    const item = evidenceLine(title, evidence?.[key], key === 'shares'
+      ? { nextFetchAt: shareSchedule, shareEvent } : {});
+    if (key === selectedGroup) {
+      item.classList.add('is-selected');
+      item.tabIndex = -1;
+      item.setAttribute('aria-label', title);
+    }
+    list.append(item);
+  }
+  details.append(list);
+  return details;
+}
+
+function createReviewEvents(events) {
+  if (!events?.length) return null;
+  const eventList = createElement('ul', 'review-events');
+  for (const event of events) {
+    const item = createElement('li');
+    const dates = [
+      event.date && `事件日 ${event.date}`,
+      event.effectiveDate && event.effectiveDate !== event.date && `生效日 ${event.effectiveDate}`
+    ].filter(Boolean).join(' · ');
+    item.append(
+      createElement('strong', '', Object.hasOwn(SHARE_EVENT_LABELS, event.kind)
+        ? SHARE_EVENT_LABELS[event.kind] : '基金事件'),
+      createElement('span', '', [dates, event.status === 'confirmed' ? '已核对' : '待核对'].filter(Boolean).join(' · '))
+    );
+    const link = safeSourceLink(event.sourceUrl, event.status === 'confirmed' ? '核对公告' : '查看待核对线索');
+    if (link) item.append(link);
+    eventList.append(item);
+  }
+  return eventList;
 }
 
 function renderDataStatus() {
@@ -637,9 +707,15 @@ function renderDataStatus() {
     ));
   } else if (shareSync) {
     const stateLabel = {
+      scheduled: '等待计划抓取',
+      running: '正在抓取',
+      attempted: '本轮已尝试，缺口随下批补抓',
+      failed: '同步失败',
+      ready: '已完整'
+    }[shareSync.scheduleState] || {
       ready: '已完整',
-      waiting: '待交易所发布 / 等待自动重试',
-      failed: '同步失败 / 等待自动重试',
+      waiting: shareSync.nextRetryAt ? '等待计划抓取' : '份额尚未齐全',
+      failed: '同步失败',
       incomplete: '历史不完整',
       unavailable: '暂无行情交易日'
     }[shareSync.state] || shareSync.state;
@@ -695,10 +771,14 @@ function visibleRows() {
     const searchMatch = !query || row.code.includes(query) || row.name.toLowerCase().includes(query);
     return categoryMatch && searchMatch;
   });
+  const sortKey = state.sortKey;
+  const sortByShare = sortKey === 'shareDelta' || sortKey === 'estimatedSubscription';
+  const sortValue = (row) => sortByShare
+    ? tableShareMetric(row, sortKey).value
+    : state.indexValuations[row.code]?.[sortKey] ?? row[sortKey];
   const compareForSort = (left, right) => {
-    if (!state.sortKey) return 0;
-    const a = left[state.sortKey];
-    const b = right[state.sortKey];
+    const a = sortValue(left);
+    const b = sortValue(right);
     const aMissing = a === null || a === undefined || a === '';
     const bMissing = b === null || b === undefined || b === '';
     if (aMissing && bMissing) return 0;
@@ -812,10 +892,12 @@ async function persistCatalogOrder(previousRows, previousSummary) {
 
 function renderTable() {
   const rows = visibleRows();
+  const valuationHeaders = document.querySelectorAll('th[data-column-key="indexValuation"]');
   const focused = document.activeElement;
   const focusedPool = [elements.etfRows, elements.etfCards].find((pool) => pool?.contains(focused));
   const focusedCode = focusedPool ? focused.closest('[data-etf-code]')?.dataset.etfCode : null;
   const focusedMove = focusedCode ? focused.dataset.move : null;
+  const focusedEvidence = focusedCode ? focused.dataset.evidence : null;
   document.querySelectorAll('th[data-sort]').forEach((header) => {
     const active = header.dataset.sort === state.sortKey;
     header.setAttribute(
@@ -852,13 +934,14 @@ function renderTable() {
     tr.tabIndex = 0;
     tr.dataset.etfCode = row.code;
     tr.setAttribute('role', 'button');
-    tr.classList.toggle('is-candidate', row.scoreSignal);
+    tr.classList.toggle('is-candidate', state.columnVisibility.researchScore && row.scoreSignal);
     tr.classList.toggle('is-stale', row.isStale);
     tr.classList.toggle('is-pinned', row.isPinned);
     tr.classList.toggle('is-highlighted', row.isHighlighted);
     tr.draggable = !state.savingOrder;
     tr.classList.toggle('is-saving', state.savingOrder);
     if (row.isStale) tr.title = row.staleness || '行情数据已过期';
+    else if (row.refreshWarning) tr.title = row.refreshWarning;
     tr.setAttribute('aria-label', `查看 ${row.name} 详情`);
     tr.append(createEtfCell(row));
     tr.append(createElement('td', '', formatter.price(row.price)));
@@ -876,6 +959,10 @@ function renderTable() {
     tr.append(createElement('td', directionClass(row.return20d), formatter.percent(row.return20d)));
     tr.append(createShareMetricCell(row, 'shareDelta'));
     tr.append(createShareMetricCell(row, 'estimatedSubscription'));
+    const valuation = state.indexValuations[row.code];
+    for (const header of valuationHeaders) {
+      tr.append(createValuationCell(header.dataset.sort ?? 'peTemperature', valuation));
+    }
     tr.append(createSignalCell(row));
     tr.append(createWindowMetricCell(row, 5));
     tr.append(createWindowMetricCell(row, 20));
@@ -920,7 +1007,8 @@ function renderTable() {
   }
   if (focusedCode) {
     const entry = focusedPool.querySelector(`[data-etf-code="${focusedCode}"]`);
-    const target = focusedMove ? entry?.querySelector(`[data-move="${focusedMove}"]`) : entry;
+    const target = focusedMove ? entry?.querySelector(`[data-move="${focusedMove}"]`)
+      : focusedEvidence ? entry?.querySelector(`[data-evidence="${focusedEvidence}"]`) : entry;
     target?.focus({ preventScroll: true });
   }
 }
@@ -945,8 +1033,13 @@ function createEtfCard(row) {
   const tags = createElement('div', 'etf-card-tags');
   if (row.isPinned) tags.append(createElement('span', 'pin-tag', '置顶'));
   if (row.isHighlighted) tags.append(createElement('span', 'focus-tag', '重点'));
+  if (row.quoteSource === '腾讯财经') tags.append(createElement('span', 'freshness-tag', '腾讯财经'));
   if (row.isStale) {
     tags.append(createElement('span', 'freshness-tag', row.quoteStatus === 'missing' ? '无行情' : '数据过期'));
+  } else if (row.refreshWarning) {
+    const warning = createElement('span', 'freshness-tag', '更新延迟');
+    warning.title = row.refreshWarning;
+    tags.append(warning);
   }
   identity.append(title, tags);
   const quote = createElement('div', 'etf-card-quote');
@@ -961,7 +1054,7 @@ function createEtfCard(row) {
     ? '后台版本过旧'
     : subscriptionReady
       ? Number.isFinite(row.estimatedSubscription) ? formatter.signedAmount(row.estimatedSubscription) : '缺少同日收盘'
-      : shareMetricStatusLabel(row.shareMetricStatus);
+      : shareMetricStatusLabel(row.shareMetricStatus, row.shareMetricGapReason, row.tradeDate);
   const metricGrid = createElement('div', 'etf-card-metrics');
   const metrics = [
     ['成交额', formatter.amount(row.amount), ''],
@@ -979,16 +1072,19 @@ function createEtfCard(row) {
   const officialStatus = row.latestOfficialMetricStatus === 'ready'
     ? `${row.officialShareDate || '--'} 官方日终`
     : row.latestOfficialMetricStatus === 'insufficient'
-      ? '官方份额历史不完整'
+      ? shareMetricStatusLabel(row.latestOfficialMetricStatus, row.latestOfficialMetricGapReason)
       : '待官方份额发布';
   const status = createElement(
     'span',
     `etf-card-status ${row.latestOfficialMetricStatus === 'ready' ? 'is-ready' : 'is-pending'}`,
     officialStatus
   );
-  const score = createScorePill(row);
-  score.classList.add('mobile-score');
-  footer.append(status, score);
+  footer.append(status);
+  if (state.columnVisibility.researchScore) {
+    const score = createScorePill(row);
+    score.classList.add('mobile-score');
+    footer.append(score);
+  }
 
   card.append(header, metricGrid, footer);
   card.addEventListener('click', () => {
@@ -1025,36 +1121,26 @@ function renderEtfCards(rows) {
 
 function createShareMetricCell(row, field) {
   const td = document.createElement('td');
+  if (field === 'shareDelta') td.classList.add('share-column-start');
   const wrapper = createElement('div', 'share-metric-cell');
-  const versionMismatch = hasApiVersionMismatch();
-  const ready = !versionMismatch && row.shareMetricStatus === 'ready';
-  const value = row[field];
-  const primary = versionMismatch
-    ? '后台版本过旧'
-    : ready
-    ? field === 'shareDelta'
-      ? formatter.signedShares(value)
-      : Number.isFinite(value) ? formatter.signedAmount(value) : '缺少同日收盘'
-    : shareMetricStatusLabel(row.shareMetricStatus);
-  const note = ready && row.latestOfficialShareDeltaDate === row.tradeDate
-    ? `官方日终 ${row.tradeDate}`
-    : field === 'shareDelta' ? latestOfficialMetricNote(row) : latestOfficialSubscriptionNote(row);
-  wrapper.append(
-    createElement('strong', ready ? directionClass(value) : 'status-note', primary),
-    createElement('small', '', note)
-  );
+  const { value, date, note } = tableShareMetric(row, field);
+  const primary = field === 'shareDelta' ? formatter.signedShares(value) : formatter.signedAmount(value);
+  const label = field === 'shareDelta' ? '份额变化' : '估算净申赎';
+  const trigger = metricEvidenceButton(row, field, [label, date, primary].filter(Boolean).join(' '), 'share-metric-link');
+  trigger.append(createElement('strong', directionClass(value), primary));
+  wrapper.append(trigger);
+  if (date) {
+    const displayDate = date.slice(0, 4) === row.tradeDate?.slice(0, 4) ? date.slice(5) : date;
+    wrapper.append(createElement('small', '', displayDate));
+  }
   td.append(wrapper);
-  td.title = versionMismatch
-    ? '旧后台缺少官方份额状态字段，请安全重启后台'
-    : ready
-    ? `当前行情日 ${row.tradeDate || '--'} 官方日终指标`
-    : `${primary}；${note}`;
+  td.title = [date ? `${date} 官方日终` : '暂无官方数据', note].filter(Boolean).join(' · ');
   return td;
 }
 
 function createPremiumCell(row) {
   const td = document.createElement('td');
-  const pill = createElement('span', 'premium-pill');
+  const pill = metricEvidenceButton(row, 'premiumRate', '折溢价', 'premium-pill');
   if (Number.isFinite(row.premiumRate) && row.premiumStatus === 'valid') {
     pill.classList.add(directionClass(row.premiumRate));
     if (row.premiumAbnormal) pill.classList.add('abnormal');
@@ -1070,6 +1156,15 @@ function createPremiumCell(row) {
   }
   td.append(pill);
   return td;
+}
+
+function metricEvidenceButton(row, field, label, className) {
+  const button = createElement('button', `metric-evidence-link ${className}`);
+  button.type = 'button';
+  button.dataset.evidence = field;
+  button.setAttribute('aria-label', `查证 ${row.name} ${label}`);
+  button.addEventListener('click', () => openDetail(row.code, field));
+  return button;
 }
 
 function createEtfCell(row) {
@@ -1106,9 +1201,14 @@ function createEtfCell(row) {
     );
     warning.title = row.staleness || '行情数据已过期';
     content.append(warning);
+  } else if (row.refreshWarning) {
+    const warning = createElement('span', 'freshness-tag', '更新延迟');
+    warning.title = row.refreshWarning;
+    content.append(warning);
   }
   if (row.isPinned) content.append(createElement('span', 'pin-tag', '置顶'));
   if (row.isHighlighted) content.append(createElement('span', 'focus-tag', '重点关注'));
+  if (row.quoteSource === '腾讯财经') content.append(createElement('span', 'freshness-tag', '腾讯财经'));
   if (row.historyStatus === 'accumulating') {
     content.append(createElement('span', 'freshness-tag', '历史积累中'));
   }
@@ -1186,6 +1286,35 @@ function createOfficialShareStatusCell(row) {
   return td;
 }
 
+function createValuationCell(field, valuation) {
+  const value = valuation?.[field];
+  const isPercentile = field.endsWith('Percentile');
+  const display = Number.isFinite(value)
+    ? (isPercentile ? formatter.plainPercent(value, 1) : value.toFixed(2))
+    : value ?? '—';
+  const showDate = field === 'pe' && valuation?.date;
+  const cell = showDate
+    ? createQuantityMetricCell('indexValuation', display, valuation.date)
+    : createColumnCell('indexValuation');
+  if (!showDate) cell.textContent = display;
+  if (!valuation?.date) {
+    cell.title = valuation?.indexCode ? `指数 ${valuation.indexCode} 暂无估值数据` : '暂无已核实的跟踪指数估值';
+    return cell;
+  }
+
+  const source = valuation.source === 'csindex' ? '中证指数' : '百分位';
+  const notes = [`${valuation.indexName || '跟踪指数'}（${valuation.indexCode}）`, valuation.date, source];
+  if (value === null || value === undefined) notes.push('该来源暂无此指标');
+  if ((isPercentile && Number.isFinite(value)) ||
+      (field === 'peTemperature' && Number.isFinite(valuation.pePercentile))) {
+    notes.push(valuation.source === 'csindex'
+      ? `按历史有效正 PE 计算，${valuation.sampleCount} 个交易日，自 ${valuation.sampleStart} 起`
+      : '近 10 年历史分位');
+  }
+  cell.title = notes.join(' · ');
+  return cell;
+}
+
 function createQuantityMetricCell(column, primary, note) {
   const td = createColumnCell(column);
   const wrapper = createElement('div', `metric-value ${primary === '--' ? 'status-note' : ''}`);
@@ -1257,7 +1386,7 @@ function bindRowInteractions(tr, row) {
 }
 
 function createSignalCell(row) {
-  const td = document.createElement('td');
+  const td = createColumnCell('researchScore');
   const wrapper = createElement('div', 'score-card-line');
   wrapper.style.justifyContent = 'flex-end';
   wrapper.append(createScorePill(row));
@@ -1557,8 +1686,9 @@ async function restoreDefaultOrder() {
   }
 }
 
-async function openDetail(code) {
-  rememberDrawerTrigger(`[data-etf-code="${code}"]`);
+async function openDetail(code, evidenceField = null) {
+  const rowSelector = `[data-etf-code="${code}"]`;
+  rememberDrawerTrigger(evidenceField ? `${rowSelector} [data-evidence="${evidenceField}"]` : rowSelector);
   state.detailRequest?.abort();
   stopShareHistoryRequest();
   const request = new AbortController();
@@ -1582,7 +1712,7 @@ async function openDetail(code) {
   );
   try {
     const detail = await fetchJson(`/api/etfs/${code}?compact=1`, options);
-    if (state.detailRequest === request) renderDetail(detail, intradayResult);
+    if (state.detailRequest === request) renderDetail(detail, intradayResult, evidenceField);
   } catch (error) {
     if (state.detailRequest === request) {
       request.abort();
@@ -1591,15 +1721,144 @@ async function openDetail(code) {
   }
 }
 
-function renderDetail(detail, intradayResult) {
+function createDrawerEvidence(detail, row, shareMetric, iopv, selectedGroup) {
+  const sync = state.summary?.shareSyncStatus;
+  const nextFetchAt = !shareMetric.officialShareDate && sync?.targetDate === row.tradeDate ? sync.nextRetryAt : null;
+  const sourceRecord = sync?.targetDate === row.tradeDate ? Object.values(sync.exchanges || {})
+    .find((exchange) => exchange.missingCodes?.includes(row.code)) : null;
+  const priorShareDate = row.officialShareDate && row.officialShareDate !== shareMetric.officialShareDate;
+  const eventKind = confirmedShareEventKind(shareMetric.shareAction, shareMetric.gapReason);
+  const note = [
+    shareEstimateGapText(shareMetric.gapReason, shareMetric.shareAction),
+    !shareMetric.officialShareDate && priorShareDate ? `最近可用官方份额为 ${row.officialShareDate}` : null,
+    sourceRecord?.message
+  ].filter(Boolean).join(' · ');
+  const evidence = {
+    quote: {
+      tradeDate: row.tradeDate,
+      source: row.quoteSource || null,
+      dataTime: row.dataTime,
+      fetchedAt: row.snapshotFetchedAt || row.capturedAt,
+      status: row.quoteStatus,
+      message: row.staleness,
+      sourceUrl: row.quoteSource ? row.sourceUrl : null
+    },
+    shares: {
+      tradeDate: shareMetric.officialShareDate,
+      source: row.sharesSource || detail.shareHistory?.sourceName,
+      fetchedAt: row.currentOfficialShareFetchedAt,
+      status: eventKind || (
+        sourceRecord?.status === 'failed' ? 'failed'
+          : nextFetchAt && !shareMetric.officialShareDate ? 'scheduled' : shareMetric.status
+      ),
+      coverage: shareMetric.officialShareDate && shareMetric.previousOfficialShareDate && shareMetric.gapReason !== 'missing_previous_share'
+        ? '相邻官方份额 2/2' : null,
+      message: note,
+      sourceUrl: detail.shareHistory?.sourceUrl
+    },
+    premium: {
+      tradeDate: iopv.tradeDate || row.iopvDataTime?.slice(0, 10),
+      source: iopv.source || row.iopvSource,
+      dataTime: iopv.dataTime || row.iopvDataTime,
+      fetchedAt: iopv.fetchedAt || row.iopvFetchedAt,
+      status: iopv.status || row.premiumStatus,
+      message: iopv.message || row.premiumMessage,
+      sourceUrl: iopv.sourceUrl || row.iopvSourceUrl
+    }
+  };
+  return createReviewEvidence(evidence, nextFetchAt, selectedGroup, shareMetric.shareAction);
+}
+
+function createPcfSection(code, signal) {
+  const section = createElement('details', 'detail-section');
+  const panel = createElement('div', 'pcf-panel');
+  section.append(createElement('summary', '', '交易所申赎清单'), panel);
+  let loading = false;
+  let loaded = false;
+
+  section.addEventListener('toggle', async () => {
+    if (!section.open || loaded || loading || signal.aborted) return;
+    loading = true;
+    const status = createElement('p', 'muted-note', '正在加载交易所申赎清单…');
+    status.setAttribute('role', 'status');
+    panel.replaceChildren(status);
+    try {
+      const pcf = await fetchJson(`/api/etfs/${code}/pcf`, { signal });
+      if (signal.aborted) return;
+      renderPcf(panel, pcf);
+      loaded = true;
+    } catch {
+      if (!signal.aborted) status.textContent = '暂未取得交易所申赎清单，可收起后重新展开。';
+    } finally {
+      loading = false;
+    }
+  });
+  return section;
+}
+
+function renderPcf(panel, pcf) {
+  const amount = (value) => Number.isFinite(value)
+    ? value.toLocaleString('zh-CN', { maximumFractionDigits: 4 }) : '—';
+  const securityCount = pcf.components.filter((item) => !item.isCash).length;
+  const cashLabels = { 0: '禁止', 1: '允许', 2: '必须' };
+  const meta = createElement('p', 'muted-note', [
+    `${pcf.tradeDate} · ${pcf.source}`,
+    `最小申赎单位 ${amount(pcf.creationUnit)} 份`,
+    `${securityCount} 项证券`,
+    pcf.stale ? '更新暂不可用，显示上次取得的清单' : null
+  ].filter(Boolean).join(' · '));
+  const note = createElement('p', 'muted-note', '数量按一个最小申赎单位列示。基金实际持仓以基金定期报告为准。');
+  const scroll = createElement('div', 'pcf-table-scroll');
+  scroll.tabIndex = 0;
+  scroll.setAttribute('role', 'region');
+  scroll.setAttribute('aria-label', '申赎篮子证券与现金替代明细');
+  const table = createElement('table', 'pcf-table');
+  table.setAttribute('aria-label', 'ETF 申赎清单明细');
+  const head = createElement('thead');
+  const headings = createElement('tr');
+  ['证券', '数量', '现金替代', '申购替代额（元）', '赎回替代额（元）'].forEach((label) => {
+    const heading = createElement('th', '', label);
+    heading.scope = 'col';
+    headings.append(heading);
+  });
+  head.append(headings);
+  const body = createElement('tbody');
+  for (const item of pcf.components) {
+    const row = createElement('tr');
+    const security = createElement('td', '', [item.code, item.name].filter(Boolean).join(' '));
+    const cash = item.isCash ? '申赎现金' : cashLabels[item.cashFlag] || (item.cashFlag ? `标志 ${item.cashFlag}` : '—');
+    row.append(security,
+      createElement('td', '', item.isCash ? '—' : amount(item.quantity)),
+      createElement('td', '', cash),
+      createElement('td', '', amount(item.creationCash)),
+      createElement('td', '', amount(item.redemptionCash)));
+    body.append(row);
+  }
+  table.append(head, body);
+  scroll.append(table);
+  const source = createElement('a', 'source-link', '查看交易所原始清单');
+  source.href = pcf.sourceUrl;
+  source.target = '_blank';
+  source.rel = 'noopener noreferrer';
+  panel.replaceChildren(meta, note);
+  if (Number.isFinite(pcf.previousCash) || Number.isFinite(pcf.estimatedCash)) {
+    panel.append(createElement('p', 'muted-note',
+      `前一交易日现金差额 ${amount(pcf.previousCash)} 元 · 当日预估现金差额 ${amount(pcf.estimatedCash)} 元`));
+  }
+  panel.append(scroll, source);
+}
+
+function renderDetail(detail, intradayResult, evidenceField) {
   const row = detail.quote;
   state.detailData = detail;
   elements.drawerBody.replaceChildren();
   const iopv = detail.iopvHistory;
   const currentIopv = iopv?.current || {};
   const currentShareMetric = row.currentDayShareMetrics || {};
-  const currentShareStatus = shareMetricStatusLabel(row.shareMetricStatus);
-  const latestOfficialStatus = shareMetricStatusLabel(row.latestOfficialMetricStatus);
+  const currentShareStatus = shareMetricStatusLabel(row.shareMetricStatus, currentShareMetric.gapReason, row.tradeDate);
+  const latestOfficialStatus = shareMetricStatusLabel(row.latestOfficialMetricStatus, row.latestOfficialMetricGapReason);
+  const sameOfficialDay = Boolean(currentShareMetric.officialShareDate && currentShareMetric.officialShareDate === row.officialShareDate);
+  const estimatePriceSource = sameOfficialDay ? currentShareMetric.priceSource : row.latestOfficialMetricPriceSource;
   const premiumUnavailableLabel = currentIopv.label || (row.premiumStatus === 'valid' ? '暂无' : '数据异常');
   const items = [
     ['最新价', formatter.price(row.price), ''],
@@ -1670,11 +1929,10 @@ function renderDetail(detail, intradayResult) {
   ];
   const metricGroups = [
     {
-      title: '关键结论',
-      hint: '行情、成交与最近官方日',
+      title: '关键指标',
       labels: [
         '最新价', '涨跌幅', '成交额', '当前折溢价', '当前官方份额',
-        '最近官方日估算净申赎', '近5日累计估算净申赎', '近20日累计估算净申赎'
+        sameOfficialDay ? '当前日估算净申赎' : '最近官方日估算净申赎', '近5日累计估算净申赎', '近20日累计估算净申赎'
       ]
     },
     {
@@ -1691,8 +1949,8 @@ function renderDetail(detail, intradayResult) {
       hint: '交易所日终数据，不使用行情快照替代',
       labels: [
         '当前官方份额日期', '当前日指标状态', '当前日上一官方份额', '当前日官方份额变化',
-        '当前日估算净申赎', '最近官方总份额', '最近官方日份额变化', '最近官方日上一份额',
-        '官方份额日期与状态', '连续净申赎', '250日份额分位', '最新官方来源'
+        ...(sameOfficialDay ? [] : ['当前日估算净申赎']), '最近官方总份额', '最近官方日份额变化', '最近官方日上一份额',
+        '官方份额日期与状态', '连续净申赎', '250日份额分位', '最新官方来源', '净申赎估算价格来源'
       ]
     },
     {
@@ -1701,25 +1959,52 @@ function renderDetail(detail, intradayResult) {
       labels: ['估算基金规模', '20日波动率', '成交额分位']
     }
   ].map((group) => ({ ...group, metrics: createElement('div', 'detail-metrics') }));
+  if (estimatePriceSource) items.push(['净申赎估算价格来源', estimatePriceSource, '']);
+  const repeatedOfficialLabels = new Set([
+    '最近官方总份额', '最近官方日份额变化', '最近官方日上一份额',
+    '最近官方日估算净申赎', '官方份额日期与状态', '最新官方来源'
+  ]);
   for (const [label, value, className] of items) {
+    if (sameOfficialDay && repeatedOfficialLabels.has(label)) continue;
     const card = createElement('div', 'detail-metric');
     card.append(createElement('span', '', label), createElement('strong', className, value));
     const group = metricGroups.find((item) => item.labels.includes(label)) || metricGroups[0];
     group.metrics.append(card);
   }
-  for (const group of metricGroups) {
+  const detailSections = [];
+  for (const [index, group] of metricGroups.entries()) {
     if (!group.metrics.childElementCount) continue;
-    const section = createElement('section', 'detail-section');
-    const heading = createElement('div', 'detail-section-head');
-    heading.append(
-      createElement('h3', '', group.title),
-      createElement('span', '', group.hint)
+    if (index === 0) {
+      const section = createElement('section', 'detail-section detail-section-summary');
+      const heading = createElement('div', 'detail-section-head');
+      heading.append(createElement('h3', '', group.title));
+      section.append(heading, group.metrics);
+      elements.drawerBody.append(section);
+      continue;
+    }
+    const section = createElement('details', 'detail-section');
+    section.append(
+      createElement('summary', '', group.title),
+      createElement('p', 'muted-note', group.hint),
+      group.metrics
     );
-    section.append(heading, group.metrics);
-    elements.drawerBody.append(section);
+    detailSections.push(section);
   }
 
-  const scoreNote = createElement('section', 'signal-note');
+  const events = [currentShareMetric.shareAction];
+  if (row.latestOfficialShareAction?.date !== currentShareMetric.shareAction?.date) events.push(row.latestOfficialShareAction);
+  const eventList = createReviewEvents(events.filter(Boolean));
+  if (eventList) elements.drawerBody.append(eventList);
+  const group = evidenceField === 'premiumRate' ? 'premium' : evidenceField ? 'shares' : null;
+  const evidence = createDrawerEvidence(detail, row, currentShareMetric, currentIopv, group);
+  evidence.open = Boolean(evidenceField);
+  elements.drawerBody.append(evidence);
+  if (evidenceField) afterRender(() => {
+    if (state.detailData === detail) evidence.querySelector('.is-selected')?.focus();
+  });
+
+  const scoreNote = createElement('details', 'detail-section research-detail');
+  scoreNote.append(createElement('summary', '', '研究评分与指标贡献'));
   const scoreHeading = createElement('div', 'chart-card-heading');
   scoreHeading.append(createElement('h3', '', '异常资金评分贡献'));
   const scoreActions = createElement('div', 'score-card-line');
@@ -1745,26 +2030,6 @@ function renderDetail(detail, intradayResult) {
       '数据不足：需要至少 20 个连续可配对的官方份额变化，以及完整的 20 日成交额基准。缺失日期不使用 0 或模拟值补齐。'
     ));
   }
-  elements.drawerBody.append(scoreNote);
-
-  const signalNote = createElement('section', 'signal-note');
-  signalNote.append(createElement('h3', '', '旧版规则对照'));
-  const signalList = createElement('div', 'signal-explain-list');
-  const detailSignals = row.signals || [];
-  const emptySignals = createElement('p', '', '旧版规则当前没有触发标签');
-  if (!detailSignals.length) {
-    signalList.append(emptySignals);
-  } else {
-    for (const signal of detailSignals) {
-      signalList.append(createElement(
-        'p',
-        '',
-        `${signal.label}：${signalCondition(signal.key, row)}`
-      ));
-    }
-  }
-  signalNote.append(signalList);
-  elements.drawerBody.append(signalNote);
 
   const sourceLinks = createElement('div', 'source-links');
   const methodologyLink = createElement('a', 'source-link', '指标口径');
@@ -1775,8 +2040,8 @@ function renderDetail(detail, intradayResult) {
     document.querySelector('#methodology').focus();
   });
   sourceLinks.append(methodologyLink);
-  const sourceLink = createElement('a', 'source-link', '东方财富原始行情 ↗');
-  sourceLink.href = `https://quote.eastmoney.com/${row.code}.html`;
+  const sourceLink = createElement('a', 'source-link', `${row.quoteSource || '东方财富'}原始行情 ↗`);
+  sourceLink.href = row.sourceUrl || `https://quote.eastmoney.com/${row.code}.html`;
   sourceLink.target = '_blank';
   sourceLink.rel = 'noopener noreferrer';
   sourceLinks.append(sourceLink);
@@ -1802,7 +2067,6 @@ function renderDetail(detail, intradayResult) {
     officialLink.rel = 'noopener noreferrer';
     sourceLinks.append(officialLink);
   }
-  elements.drawerBody.append(sourceLinks);
 
   const iopvCard = createElement('section', 'chart-card iopv-chart-card');
   const iopvHeading = createElement('div', 'chart-card-heading');
@@ -1819,7 +2083,6 @@ function renderDetail(detail, intradayResult) {
   const iopvExport = createElement('a', 'button button-quiet share-export', '导出折溢价历史 CSV');
   iopvExport.href = `/api/export.csv?code=${row.code}&type=iopv`;
   iopvCard.append(iopvHeading, iopvStats, iopvChart, iopvNote, iopvExport);
-  elements.drawerBody.append(iopvCard);
 
   const shareCard = createElement('section', 'chart-card share-chart-card');
   const shareHeading = createElement('div', 'chart-card-heading');
@@ -1867,7 +2130,6 @@ function renderDetail(detail, intradayResult) {
   });
   shareActions.append(shareExport, shareRetry);
   shareCard.append(shareHeading, rangeSummary, shareChart, coverageNote, shareSyncNote, shareActionLinks, shareActions);
-  elements.drawerBody.append(shareCard);
 
   const intradayCard = createElement('section', 'chart-card');
   intradayCard.append(createElement('h3', '', '当日分时'));
@@ -1876,14 +2138,16 @@ function renderDetail(detail, intradayResult) {
   const intradayChart = createElement('div', 'chart');
   intradayChart.id = 'intradayChart';
   intradayCard.append(intradayNote, intradayChart);
-  elements.drawerBody.append(intradayCard);
 
   const dailyCard = createElement('section', 'chart-card');
   dailyCard.append(createElement('h3', '', '近两年日 K 与成交额'));
   const dailyChart = createElement('div', 'chart chart-tall');
   dailyChart.id = 'dailyChart';
   dailyCard.append(dailyChart);
-  elements.drawerBody.append(dailyCard);
+  const pcf = createPcfSection(row.code, state.detailRequest.signal);
+  elements.drawerBody.append(
+    shareCard, pcf, iopvCard, intradayCard, dailyCard, ...detailSections, scoreNote, sourceLinks
+  );
 
   afterRender(() => {
     if (state.detailData !== detail || !window.echarts) return;
@@ -1915,10 +2179,6 @@ function renderDetail(detail, intradayResult) {
         Number.isFinite(data.tailVolumeShare) ? `尾盘成交占比 ${formatter.plainPercent(data.tailVolumeShare * 100)}` : null
       ].filter(Boolean).join(' · ');
       intradayInstance.setOption(buildIntradayOption(data), true);
-      if (data.tailVolumeShare >= 0.2 && !detailSignals.some((signal) => signal.key === 'tail-volume')) {
-        emptySignals.remove();
-        signalList.append(createElement('p', '', `尾盘异动：${signalCondition('tail-volume', row)}`));
-      }
     });
   });
 }
@@ -2008,19 +2268,18 @@ function renderShareRange({ preserveZoom = false } = {}) {
     const rangeQuery = state.detailData.shareHistory?.extendedRanges ? `&days=${state.shareRange}` : '';
     shareExport.href = `/api/export.csv?code=${state.detailData.quote.code}&type=shares${rangeQuery}`;
   }
-  const actions = (range?.points || []).filter((point) => point.shareActionSourceUrl);
-  const actionKey = actions.map((point) => point.tradeDate).join(',');
+  const actions = (range?.points || []).flatMap((point) => {
+    const kind = confirmedShareEventKind(point.shareAction, point.estimateGapReason);
+    const url = point.shareAction?.sourceUrl || point.shareActionSourceUrl;
+    return kind && url ? [{ date: point.tradeDate, kind, url }] : [];
+  });
+  const actionKey = JSON.stringify(actions);
   if (actionLinks.dataset.dates !== actionKey) {
     actionLinks.dataset.dates = actionKey;
-    actionLinks.replaceChildren(...actions.map((point) => {
-      const link = createElement('a', 'source-link', `${point.tradeDate} 份额折算依据 ↗`);
-      link.href = point.shareActionSourceUrl;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      return link;
-    }));
+    const links = actions.map(({ date, kind, url }) => safeSourceLink(url, `${date} ${SHARE_EVENT_LABELS[kind]}公告`));
+    actionLinks.replaceChildren(...links.filter(Boolean));
   }
-  actionLinks.hidden = !actions.length;
+  actionLinks.hidden = !actionLinks.childElementCount;
   summary.replaceChildren();
   if (!range) {
     summary.append(createElement('div', 'share-empty', longRange && state.shareHistoryMessage && !canRetry
@@ -2084,16 +2343,17 @@ function renderShareRange({ preserveZoom = false } = {}) {
 
 function buildShareOption(range, history, longRange) {
   const points = range.points || [];
+  const eventKinds = points.map((point) => confirmedShareEventKind(point.shareAction, point.estimateGapReason));
   const dates = points.map((point) => point.tradeDate);
   const shares = points.map((point) => (
     Number.isFinite(point.shares) ? point.shares / 1e8 : null
   ));
-  const cumulative = points.map((point) => (
-    Number.isFinite(point.cumulativeEstimatedSubscription)
+  const cumulative = points.map((point, index) => (
+    !eventKinds[index] && Number.isFinite(point.cumulativeEstimatedSubscription)
       ? point.cumulativeEstimatedSubscription / 1e8
       : null
   ));
-  const segmented = longRange || points.some((point) => point.estimateGapReason === 'share_split' || point.estimatedSegment > 1);
+  const segmented = longRange || eventKinds.some(Boolean) || points.some((point) => point.estimatedSegment > 1);
   const cumulativeLabel = segmented ? '分段累计估算净申赎' : '累计估算净申赎';
   return {
     animation: false,
@@ -2115,13 +2375,14 @@ function buildShareOption(range, history, longRange) {
         const index = items[0]?.dataIndex ?? 0;
         const point = points[index];
         if (!point) return '';
+        const isEvent = Boolean(eventKinds[index]);
         return [
           point.tradeDate,
           `官方总份额：${formatter.shares(point.shares)}`,
-          `当日份额变化：${point.shareDelta === null ? '--' : formatter.signedShares(point.shareDelta)}`,
-          `当日估算净申赎：${point.estimatedSubscription === null ? '--' : formatter.signedAmount(point.estimatedSubscription)}`,
-          `${cumulativeLabel}：${formatter.signedAmount(point.cumulativeEstimatedSubscription)}`,
-          SHARE_ESTIMATE_GAPS[point.estimateGapReason] || null,
+          `当日份额变化：${formatter.signedShares(isEvent ? null : point.shareDelta)}`,
+          `当日估算净申赎：${formatter.signedAmount(isEvent ? null : point.estimatedSubscription)}`,
+          `${cumulativeLabel}：${formatter.signedAmount(isEvent ? null : point.cumulativeEstimatedSubscription)}`,
+          shareEstimateGapText(point.estimateGapReason, point.shareAction),
           `来源：${point.source || history.sourceName}`
         ].filter(Boolean).join('<br>');
       }
@@ -2381,19 +2642,6 @@ function emptyChartOption(message) {
     yAxis: { show: false },
     series: []
   };
-}
-
-function signalCondition(key, row) {
-  const dataTime = formatter.time(row.dataTime);
-  const conditions = {
-    volume: `20日量比 ${formatter.ratio(row.volumeRatio)}，触发阈值 2.00×`,
-    'sustained-volume': '当日与上一完整交易日均达到 1.50× 以上',
-    'tail-volume': '14:30 后成交额占全天成交额达到 20% 以上',
-    'share-up': `份额变化 ${formatter.signedShares(row.shareDelta)}`,
-    'broad-resonance': '至少 2 只宽基核心 ETF 当日成交额达到 20 日均值 2 倍',
-    candidate: '宽基共振，或显著放量与份额增加同时出现'
-  };
-  return `${conditions[key] || '已触发规则'}；数据时间 ${dataTime}`;
 }
 
 function createScoreComponent(component) {
@@ -2667,7 +2915,7 @@ function showToast(message) {
 }
 
 function bindEvents() {
-  elements.refreshButton.addEventListener('click', () => refreshData());
+  elements.refreshButton.addEventListener('click', () => refreshData('quotes'));
   document.querySelectorAll('[data-refresh-kind]').forEach((button) => {
     button.addEventListener('click', () => refreshData(button.dataset.refreshKind));
   });
@@ -2701,7 +2949,11 @@ function bindEvents() {
     input.addEventListener('change', () => {
       const key = input.dataset.columnToggle;
       state.columnVisibility[key] = input.checked;
-      if (!input.checked && state.sortKey === key) state.sortKey = null;
+      if (!input.checked) {
+        const activeHeader = [...document.querySelectorAll('th[data-column-key][data-sort]')]
+          .find((header) => header.dataset.sort === state.sortKey);
+        if (activeHeader?.dataset.columnKey === key) state.sortKey = null;
+      }
       applyColumnSettings({ persist: true });
       renderTable();
     });
@@ -2761,9 +3013,13 @@ async function initializePage() {
   applyDensity();
   bindEvents();
   loadSummary();
+  loadIndexValuations();
 }
 
 initializePage();
 setInterval(() => {
   if (document.visibilityState === 'visible') loadSummary({ silent: true });
 }, 30000);
+setInterval(() => {
+  if (document.visibilityState === 'visible') loadIndexValuations();
+}, 300000);

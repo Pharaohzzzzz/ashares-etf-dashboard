@@ -213,8 +213,7 @@ test('overview copy distinguishes pending current shares from the latest officia
   const client = fs.readFileSync(path.join(root, 'public', 'app.js'), 'utf8');
 
   assert.match(html, /行情日官方净申购/);
-  assert.match(html, /最近完整评分日异动线索/);
-  assert.match(html, /评分基于/);
+  assert.doesNotMatch(html, /重点标的复盘|最近完整评分日异动线索/);
   assert.match(html, /异常资金评分/);
   assert.match(html, /交易所官方份额通常不是盘中逐秒数据/);
   assert.doesNotMatch(html, /信号评估/);

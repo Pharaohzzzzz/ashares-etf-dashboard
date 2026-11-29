@@ -36,10 +36,12 @@ test('latest snapshots and previous shares use trade-date boundaries', () => {
     code: '510300', price: 4.06, previousClose: 4.05, change: 0.01,
     changePercent: 0.25, open: 4.05, high: 4.07, low: 4.04,
     volume: 100, amount: 400, turnoverRate: 1.2, shares: 1000,
-    marketValue: 4000, timestamp: 1795075898
+    marketValue: 4000, timestamp: Date.parse('2026-11-18T07:00:00Z') / 1000
   };
   db.saveSnapshot(quote, '2026-11-18', '2026-11-18T07:00:00.000Z');
-  db.saveSnapshot({ ...quote, shares: 1200 }, '2026-11-19', '2026-11-19T07:00:00.000Z');
+  db.saveSnapshot({
+    ...quote, shares: 1200, timestamp: Date.parse('2026-11-19T07:00:00Z') / 1000
+  }, '2026-11-19', '2026-11-19T07:00:00.000Z');
   const latest = db.getLatestSnapshots();
   assert.equal(latest.length, 1);
   assert.equal(latest[0].shares, 1200);

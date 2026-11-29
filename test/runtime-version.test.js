@@ -3,7 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { API_VERSION, FINGERPRINT_FILES, getBuildId } = require('../server/runtime-version');
 
 test('runtime version exposes a stable API contract and source fingerprint', () => {
@@ -25,3 +27,39 @@ test('startup script detects an outdated backend before declaring it running', (
   assert.match(script, /apiVersion/);
   assert.match(script, /stop-dashboard\.ps1/);
 });
+
+test('Windows process guard accepts the same dashboard through a junction and rejects another entry',
+  { skip: process.platform !== 'win32' }, (context) => {
+    const root = path.join(__dirname, '..');
+    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'etf-process-test-'));
+    const alias = path.join(fixture, 'alias');
+    const other = path.join(fixture, 'index.js');
+    fs.symlinkSync(root, alias, 'junction');
+    fs.writeFileSync(other, '');
+    context.after(() => {
+      fs.unlinkSync(other);
+      fs.rmdirSync(alias);
+      fs.rmdirSync(fixture);
+    });
+    const result = execFileSync('powershell.exe', [
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', [
+        "$ErrorActionPreference = 'Stop'",
+        '. $env:ETF_PROCESS_TEST_GUARD',
+        "$nodePrefix = 'node.exe '",
+        "$quote = [char]34",
+        'Test-DashboardProcessEntry -CommandLine ($nodePrefix + $quote + $env:ETF_PROCESS_TEST_ALIAS + $quote) -EntryPath $env:ETF_PROCESS_TEST_EXPECTED -NodePath $env:ETF_PROCESS_TEST_NODE',
+        'Test-DashboardProcessEntry -CommandLine ($nodePrefix + $quote + $env:ETF_PROCESS_TEST_OTHER + $quote) -EntryPath $env:ETF_PROCESS_TEST_EXPECTED -NodePath $env:ETF_PROCESS_TEST_NODE'
+      ].join('\n')
+    ], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        ETF_PROCESS_TEST_GUARD: path.join(root, 'scripts', 'dashboard-process.ps1'),
+        ETF_PROCESS_TEST_NODE: process.execPath,
+        ETF_PROCESS_TEST_EXPECTED: path.join(root, 'server', 'index.js'),
+        ETF_PROCESS_TEST_ALIAS: path.join(alias, 'server', 'index.js'),
+        ETF_PROCESS_TEST_OTHER: other
+      }
+    });
+    assert.deepEqual(result.trim().split(/\r?\n/), ['True', 'False']);
+  });

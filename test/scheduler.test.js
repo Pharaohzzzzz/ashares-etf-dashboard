@@ -43,6 +43,7 @@ test('scheduler catches up after the scheduled minutes and retries only incomple
   let clock = '07:31:00';
   let barsAvailable = false;
   let historyCalls = 0;
+  const shareDates = [];
   const providers = {
     db,
     now: () => new Date(`${date}T${clock}Z`),
@@ -53,7 +54,7 @@ test('scheduler catches up after the scheduled minutes and retries only incomple
     klineProvider: async () => { historyCalls += 1; return barsAvailable ? [bar] : []; },
     officialIopvProvider: async () => { throw new Error('fixture: IOPV unavailable'); },
     supplementaryIopvProvider: async () => new Map(),
-    sseShareProvider: async () => new Map([[code, 1000]]),
+    sseShareProvider: async (tradeDate) => { shareDates.push(tradeDate); return new Map(); },
     szseShareProvider: async () => { throw new Error('no targets on this exchange'); },
     calendarProvider: async () => ({
       source: '深交所', sourceUrl: null, month: '2026-11', rows: [{ date, isTrading: true }]
@@ -77,4 +78,41 @@ test('scheduler catches up after the scheduled minutes and retries only incomple
   clock = '10:40:00';
   await tick();
   assert.equal(historyCalls, 2);
+  assert.deepEqual(shareDates, []);
+  providers.now = () => new Date('2026-11-21T00:00:00Z');
+  await tick();
+  assert.deepEqual(shareDates, [date]);
+  providers.now = () => new Date('2026-11-21T04:00:00Z');
+  await tick();
+  providers.now = () => new Date('2026-11-22T00:00:00Z');
+  await tick();
+  assert.deepEqual(shareDates, [date]);
+});
+
+test('an overdue official share batch does not block a trading session quote tick', async (context) => {
+  let time = new Date('2026-11-23T01:29:55Z');
+  let quotes = 0;
+  let resolveShare;
+  let signalShareStarted;
+  const shareStarted = new Promise((resolve) => { signalShareStarted = resolve; });
+  const shareFetch = new Promise((resolve) => { resolveShare = resolve; });
+  const scheduler = createScheduler({
+    getTradingCalendarStatus: () => ({ known: true, isTradingDay: true }),
+    async refreshQuotes() { quotes += 1; },
+    async retryPendingOfficialShares() {
+      signalShareStarted();
+      return shareFetch;
+    }
+  }, { now: () => time, log: () => {} });
+  context.after(() => {
+    scheduler.stop();
+    resolveShare(null);
+  });
+  const backlog = scheduler.runCheck();
+  await shareStarted;
+  time = new Date('2026-11-23T01:30:30Z');
+  await scheduler.runCheck();
+  assert.equal(quotes, 1);
+  resolveShare(null);
+  await backlog;
 });

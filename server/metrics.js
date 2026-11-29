@@ -1,5 +1,7 @@
 'use strict';
 
+const { getOfficialShareAction, getShareAdjustmentKind } = require('../config/etf-share-actions');
+
 function scale(value, decimals = 0) {
   if (value === null || value === undefined || value === '' || value === '-') return null;
   const number = Number(value);
@@ -49,7 +51,16 @@ function annualizedVolatility(closesAscending, periods = 20) {
   return Math.sqrt(variance) * Math.sqrt(252);
 }
 
-function calculateShareStreak(history, tradeDates) {
+function officialShareDelta(currentShares, previousShares, shareAction) {
+  if (
+    getShareAdjustmentKind(shareAction) ||
+    !Number.isFinite(currentShares) || currentShares <= 0 ||
+    !Number.isFinite(previousShares) || previousShares <= 0
+  ) return null;
+  return currentShares - previousShares;
+}
+
+function calculateShareStreak(history, tradeDates, code) {
   const latest = history.at(-1);
   if (!latest || !tradeDates.length || tradeDates.at(-1) !== latest.tradeDate) {
     return { direction: null, label: '持平', days: 0 };
@@ -58,10 +69,11 @@ function calculateShareStreak(history, tradeDates) {
   let direction = null;
   let days = 0;
   for (let index = tradeDates.length - 1; index > 0; index -= 1) {
-    const currentShares = sharesByDate.get(tradeDates[index]);
+    const date = tradeDates[index];
+    const currentShares = sharesByDate.get(date);
     const previousShares = sharesByDate.get(tradeDates[index - 1]);
-    if (!Number.isFinite(currentShares) || !Number.isFinite(previousShares)) break;
-    const change = currentShares - previousShares;
+    const change = officialShareDelta(currentShares, previousShares, getOfficialShareAction(code, date));
+    if (change === null) break;
     if (change === 0) {
       if (days === 0) direction = null;
       break;
@@ -79,7 +91,7 @@ function calculateShareStreak(history, tradeDates) {
   };
 }
 
-function calculateShareWindow(history, bars, days, tradeDates = bars.map((bar) => bar.date)) {
+function calculateShareWindow(history, bars, days, tradeDates = bars.map((bar) => bar.date), code) {
   const closeByDate = new Map(bars.map((bar) => [bar.date, bar.rawClose]));
   const sharesByDate = new Map(history.map((row) => [row.tradeDate, row]));
   const latestDate = history.at(-1)?.tradeDate;
@@ -94,7 +106,7 @@ function calculateShareWindow(history, bars, days, tradeDates = bars.map((bar) =
   const points = baseDates.slice(firstPoint).map((date, index) => {
     const current = sharesByDate.get(date);
     const previous = sharesByDate.get(baseDates[firstPoint + index - 1]);
-    const shareDelta = current && previous ? current.shares - previous.shares : null;
+    const shareDelta = officialShareDelta(current?.shares, previous?.shares, getOfficialShareAction(code, date));
     const rawClose = closeByDate.get(date);
     const close = Number.isFinite(rawClose) && rawClose > 0 ? rawClose : null;
     const estimatedSubscription = shareDelta !== null && close !== null ? shareDelta * close : null;
@@ -176,6 +188,7 @@ module.exports = {
   percentile,
   periodReturn,
   annualizedVolatility,
+  officialShareDelta,
   calculateShareStreak,
   calculateShareWindow,
   calculateSignals

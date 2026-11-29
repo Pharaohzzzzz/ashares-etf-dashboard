@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { API_VERSION, getBuildId } = require('./runtime-version');
 const { isExtendedShareRange } = require('./extended-share-history');
+const { createIndexValuationLoader } = require('./index-valuations');
+const { createPcfLoader } = require('./etf-pcf');
 
 const CSV_TYPES = new Set(['summary', 'daily', 'shares', 'iopv']);
 const REFRESH_METHODS = {
@@ -101,6 +103,8 @@ function createApp({
   service,
   publicDir = path.join(__dirname, '..', 'public'),
   logger = console,
+  loadIndexValuations = createIndexValuationLoader({ logger }),
+  loadPcf = createPcfLoader({ logger }),
   runtimeVersion = {
     apiVersion: API_VERSION,
     buildId: getBuildId()
@@ -153,6 +157,10 @@ function createApp({
 
       if (url.pathname === '/api/summary' && request.method === 'GET') {
         return sendJson(response, 200, withRuntime(service.getSummary()));
+      }
+
+      if (url.pathname === '/api/index-valuations' && request.method === 'GET') {
+        return sendJson(response, 200, { byEtf: await loadIndexValuations() });
       }
 
       if (url.pathname === '/api/refresh' && request.method === 'POST') {
@@ -251,6 +259,15 @@ function createApp({
         return sendError(response, 400, 'INVALID_CODE', 'ETF 代码不在监测清单内');
       }
 
+      const pcfMatch = url.pathname.match(/^\/api\/etfs\/(\d{6})\/pcf$/);
+      if (pcfMatch && request.method === 'GET') {
+        try {
+          return sendJson(response, 200, await loadPcf(pcfMatch[1]));
+        } catch {
+          return sendError(response, 502, 'PCF_UNAVAILABLE', '暂无法获取交易所申赎清单');
+        }
+      }
+
       const intradayMatch = url.pathname.match(/^\/api\/etfs\/(\d{6})\/intraday$/);
       if (intradayMatch && request.method === 'GET') {
         const intraday = await service.getIntraday(intradayMatch[1]);
@@ -336,6 +353,7 @@ function createApp({
               { key: 'dataTime', label: '最新报价时间' },
               { key: 'capturedAt', label: '最新报价抓取时间' },
               { key: 'quoteStatus', label: '最新报价状态' },
+              { key: 'quoteSource', label: '最新报价来源' },
               { key: 'officialShareDate', label: '官方份额日期' },
               { key: 'officialShareSource', label: '官方份额来源' },
               { key: 'officialShareFetchedAt', label: '官方份额抓取时间' }
@@ -344,7 +362,8 @@ function createApp({
               dataTime: detail.quote.dataTime,
               capturedAt: detail.quote.capturedAt,
               quoteStatus: detail.quote.quoteStatusLabel || detail.quote.quoteStatus,
-              closeSource: Number.isFinite(point.close) ? '东方财富不复权日线' : '',
+              quoteSource: detail.quote.quoteSource,
+              closeSource: point.closeSource ?? (Number.isFinite(point.close) ? '东方财富不复权日线' : ''),
               officialShareDate: Number.isFinite(point.shares) ? point.tradeDate : null,
               officialShareSource: point.source,
               officialShareFetchedAt: point.officialFetchedAt || point.fetchedAt || null
@@ -408,6 +427,8 @@ function createApp({
             { key: 'previousOfficialShares', label: '当前日上一官方份额' },
             { key: 'previousOfficialShareDate', label: '当前日上一官方份额日期' },
             { key: 'shareMetricStatus', label: '当前日份额状态' },
+            { key: 'shareMetricGapReason', label: '当前日估算缺口原因' },
+            { key: 'shareActionSourceUrl', label: '当前日份额折算公告' },
             { key: 'shareDelta', label: '当前日官方份额变化' },
             { key: 'estimatedSubscription', label: '当前日估算净申赎' },
             { key: 'latestOfficialShareDelta', label: '最近官方日份额变化' },
@@ -416,6 +437,8 @@ function createApp({
             { key: 'latestOfficialPreviousDate', label: '最近官方日上一份额日期' },
             { key: 'latestOfficialEstimatedSubscription', label: '最近官方日估算净申赎' },
             { key: 'latestOfficialMetricStatus', label: '最近官方日指标状态' },
+            { key: 'latestOfficialMetricGapReason', label: '最近官方日估算缺口原因' },
+            { key: 'latestOfficialShareActionSourceUrl', label: '最近官方日份额折算公告' },
             { key: 'scoreDate', label: '评分日期' },
             { key: 'estimatedSubscription5d', label: '近5日累计估算净申赎' },
             { key: 'estimatedSubscription5dStatus', label: '近5日累计状态' },
@@ -430,11 +453,15 @@ function createApp({
             { key: 'dataTime', label: '行情时间' },
             { key: 'capturedAt', label: '抓取时间' },
             { key: 'quoteStatus', label: '行情状态' },
+            { key: 'quoteSource', label: '行情来源' },
+            { key: 'shareMetricPriceSource', label: '估算净申赎价格来源' },
             { key: 'officialShareFetchedAt', label: '官方份额抓取时间' },
             { key: 'signals', label: '候选信号' }
           ];
           csv = toCsv(headers, summary.etfs.map((row) => ({
             ...row,
+            shareActionSourceUrl: row.shareAction?.sourceUrl,
+            latestOfficialShareActionSourceUrl: row.latestOfficialShareAction?.sourceUrl,
             premiumRate: Number.isFinite(row.premiumRate)
               ? `${(row.premiumRate * 100).toFixed(4)}%`
               : (row.premiumStatusLabel || '暂无'),

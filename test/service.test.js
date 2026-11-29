@@ -103,13 +103,13 @@ test('summary calculates ratio, returns, shares and a broad resonance candidate'
     code: '510300', price: 4.4, previousClose: 4.3, change: 0.1,
     changePercent: 2, open: 4.3, high: 4.4, low: 4.2, volume: 300,
     amount: 300, turnoverRate: 3, shares: 1200, marketValue: 5000,
-    timestamp: 1795114800
+    timestamp: Date.parse('2026-10-26T07:00:00Z') / 1000
   }, '2026-10-26', '2026-10-26T07:00:00.000Z');
   db.saveSnapshot({
     code: '510300', price: 4.2, previousClose: 4.1, change: 0.1,
     changePercent: 2, open: 4.1, high: 4.2, low: 4.0, volume: 100,
     amount: 100, turnoverRate: 1, shares: 1000, marketValue: 4000,
-    timestamp: 1795028400
+    timestamp: Date.parse('2026-10-25T07:00:00Z') / 1000
   }, '2026-10-25', '2026-10-25T07:00:00.000Z');
   db.saveShareHistory([
     { code: '510300', tradeDate: '2026-10-25', shares: 1000, source: '上交所' },
@@ -168,14 +168,14 @@ test('summary excludes missing amounts from totals while preserving valid zero',
     code: '510300', price: 4, previousClose: 4, change: 0,
     changePercent: 0, open: 4, high: 4, low: 4, volume: 0,
     amount: 0, turnoverRate: 0, shares: 1000, marketValue: 4000,
-    timestamp: 1795114800
+    timestamp: Date.parse('2026-11-19T07:00:00Z') / 1000
   };
   db.saveSnapshot(quote, '2026-11-19', '2026-11-19T07:00:00.000Z');
   db.saveSnapshot({
     ...quote,
     code: '159919',
     amount: null,
-    timestamp: 1795114801
+    timestamp: Date.parse('2026-11-19T07:00:01Z') / 1000
   }, '2026-11-19', '2026-11-19T07:00:01.000Z');
   const service = new MarketService({
     db,
@@ -184,6 +184,99 @@ test('summary excludes missing amounts from totals while preserving valid zero',
   const summary = service.getSummary();
   assert.equal(summary.totalAmount, 0);
   assert.deepEqual(summary.amountCoverage, { available: 1, total: 14 });
+  db.close();
+});
+
+test('refreshQuotes uses the batch provider without per-ETF requests', async () => {
+  const db = createDatabase(':memory:');
+  let batchCalls = 0;
+  let singleCalls = 0;
+  const service = new MarketService({
+    db,
+    quoteBatchProvider: async (etfs) => {
+      batchCalls += 1;
+      return etfs.map((etf) => ({
+        code: etf.code,
+        name: etf.name,
+        price: 4,
+        previousClose: 4,
+        change: 0,
+        changePercent: 0,
+        open: 4,
+        high: 4,
+        low: 4,
+        volume: 100,
+        amount: 100,
+        turnoverRate: 1,
+        shares: 1000,
+        marketValue: 4000,
+        timestamp: Date.parse('2026-10-26T07:00:00Z') / 1000
+      }));
+    },
+    quoteProvider: async () => {
+      singleCalls += 1;
+      throw new Error('single quote provider should not run');
+    },
+    officialIopvProvider: mockOfficialIopv,
+    supplementaryIopvProvider: mockSupplementaryIopv,
+    now: () => new Date('2026-10-26T08:00:00.000Z')
+  });
+  const summary = await service.refreshQuotes();
+  assert.equal(batchCalls, 1);
+  assert.equal(singleCalls, 0);
+  assert.equal(summary.quoteStatus, 'ok');
+  assert.equal(summary.freshCount, ETFS.length);
+  db.close();
+});
+
+test('a transient quote failure keeps recent snapshots fresh until they age out', () => {
+  const db = createDatabase(':memory:');
+  let now = new Date('2026-10-26T06:51:00.000Z');
+  db.saveTradingCalendar([{
+    date: '2026-10-26',
+    isTrading: true,
+    exchangeStatus: '1',
+    name: null
+  }], { source: '深交所', fetchedAt: '2026-10-26T06:45:00.000Z' });
+  for (const etf of ETFS) {
+    db.saveSnapshot({
+      code: etf.code,
+      price: 4,
+      previousClose: 4,
+      change: 0,
+      changePercent: 0,
+      open: 4,
+      high: 4,
+      low: 4,
+      volume: 100,
+      amount: 100,
+      turnoverRate: 1,
+      shares: 1000,
+      marketValue: 4000,
+      timestamp: Date.parse('2026-10-26T06:50:00Z') / 1000
+    }, '2026-10-26', '2026-10-26T06:50:01.000Z');
+    db.recordFetchStatus(etf.code, 'quote', {
+      status: 'error',
+      attemptedAt: '2026-10-26T06:50:30.000Z',
+      successAt: '2026-10-26T06:50:01.000Z',
+      error: 'fetch failed: UND_ERR_SOCKET'
+    });
+  }
+  const service = new MarketService({ db, now: () => now });
+  const recent = service.getSummary();
+  assert.equal(recent.quoteStatus, 'ok');
+  assert.equal(recent.staleCount, 0);
+  assert.ok(recent.etfs.every((row) => (
+    row.quoteStatus === 'fresh' &&
+    !row.isStale &&
+    /UND_ERR_SOCKET/.test(row.refreshWarning)
+  )));
+
+  now = new Date('2026-10-26T06:55:00.000Z');
+  const aged = service.getSummary();
+  assert.equal(aged.quoteStatus, 'error');
+  assert.equal(aged.staleCount, ETFS.length);
+  assert.ok(aged.etfs.every((row) => row.quoteStatus === 'stale' && !row.refreshWarning));
   db.close();
 });
 
@@ -199,7 +292,7 @@ test('refreshQuotes records provider failures without discarding successes', asy
         code: etf.code, price: 1, previousClose: 1, change: 0,
         changePercent: 0, open: 1, high: 1, low: 1, volume: 1,
         amount: 1, turnoverRate: 0, shares: 1, marketValue: 1,
-        timestamp: 1795114800
+        timestamp: Date.parse('2026-10-26T07:00:00Z') / 1000
       };
     },
     officialIopvProvider: mockOfficialIopv,
@@ -238,7 +331,7 @@ test('thirteen quote failures and one success are reported as partial data anoma
         code: etf.code, price: 4, previousClose: 4, change: 0,
         changePercent: 0, open: 4, high: 4, low: 4, volume: 0,
         amount: 0, turnoverRate: 0, shares: 1000, marketValue: 4000,
-        timestamp: 1795114800
+        timestamp: Date.parse('2026-10-26T07:00:00Z') / 1000
       };
     },
     officialIopvProvider: mockOfficialIopv,
@@ -324,7 +417,7 @@ test('initialization continues when one ETF history request fails', async () => 
       code: etf.code, price: 1, previousClose: 1, change: 0,
       changePercent: 0, open: 1, high: 1, low: 1, volume: 1,
       amount: 1, turnoverRate: 0, shares: 1, marketValue: 1,
-      timestamp: 1795114800
+      timestamp: Date.parse('2026-10-26T07:00:00Z') / 1000
     }),
     sseShareProvider: async () => new Map(),
     szseShareProvider: async () => new Map(),
@@ -429,8 +522,8 @@ test('startup reconciles a new quote date over 520 bars and an official share ga
 
   await service.initialize();
   assert.equal(historyCalls.length, ETFS.length);
-  assert.deepEqual(sseCalls, [missingShareDate, '2026-11-20']);
-  assert.deepEqual(szseCalls, [missingShareDate, '2026-11-20']);
+  assert.deepEqual(sseCalls, [missingShareDate]);
+  assert.deepEqual(szseCalls, [missingShareDate]);
   assert.ok(db.getOfficialShareHistory('510300', 251)
     .some((row) => row.tradeDate === missingShareDate));
 
@@ -441,8 +534,8 @@ test('startup reconciles a new quote date over 520 bars and an official share ga
   const status = service.getDataStatus();
   assert.equal(status.dates.quoteDate, '2026-11-19');
   assert.equal(status.dates.barDate, '2026-11-19');
-  assert.equal(status.dates.officialShareDate, '2026-11-20');
-  assert.ok(status.tasks.shares.lastSuccessDate);
+  assert.equal(status.dates.officialShareDate, '2026-11-19');
+  assert.equal(status.tasks.shares.lastSuccessDate, '2026-11-19');
   db.close();
 });
 
@@ -464,7 +557,7 @@ test('official previous-day shares populate ETF share delta immediately', async 
     code: '510300', price: 4.2, previousClose: 4.1, change: 0.1,
     changePercent: 2, open: 4.1, high: 4.2, low: 4.0, volume: 100,
     amount: 100, turnoverRate: 1, shares: 1200, marketValue: 4000,
-    timestamp: 1795114800
+    timestamp: Date.parse('2026-11-19T07:00:00Z') / 1000
   }, '2026-11-19', '2026-11-19T07:00:00.000Z');
   const service = new MarketService({
     db,
@@ -789,7 +882,7 @@ test('official share sync status distinguishes waiting, failure and history gaps
   assert.equal(status.exchanges.SSE.actualCount, 0);
   assert.ok(status.lastAttemptAt);
   assert.ok(status.nextRetryAt);
-  assert.match(status.message, /等待.*重试/);
+  assert.match(status.message, /等待自动抓取/);
   assert.equal(db.getSyncTask('shares').status, 'pending');
 
   mode = 'error';
@@ -841,17 +934,18 @@ test('weekend retry backfills the previous quote trading day', async () => {
   }, '2026-11-20', '2026-11-20T07:00:00.000Z');
   db.startSyncTask('shares', {
     targetDates: ['2026-11-20'],
-    attemptedAt: '2026-11-21T01:00:00.000Z'
+    attemptedAt: '2026-11-20T13:00:00.000Z'
   });
   db.finishSyncTask('shares', {
     status: 'partial',
     failedDates: ['2026-11-20'],
     message: '周五晚发布',
-    attemptedAt: '2026-11-21T01:00:00.000Z'
+    attemptedAt: '2026-11-20T13:00:00.000Z'
   });
   const sseEtfs = ETFS.filter((etf) => etf.code.startsWith('5'));
   const szseEtfs = ETFS.filter((etf) => etf.code.startsWith('1'));
   const requested = [];
+  let now = new Date('2026-11-20T23:59:59.000Z');
   const service = new MarketService({
     db,
     sseShareProvider: async (date) => {
@@ -873,10 +967,14 @@ test('weekend retry backfills the previous quote trading day', async () => {
         name: '周末'
       }]
     }),
-    now: () => new Date('2026-11-21T02:00:00.000Z')
+    now: () => now
   });
   await service.ensureTradingCalendar({ force: true });
 
+  assert.equal(await service.retryPendingOfficialShares(), null);
+  assert.deepEqual(requested, []);
+  assert.equal(service.getOfficialShareSyncStatus().nextRetryAt, '2026-11-21T00:00:00.000Z');
+  now = new Date('2026-11-21T00:00:00.000Z');
   const result = await service.retryPendingOfficialShares();
   assert.ok(result);
   assert.ok(requested.includes('2026-11-20'));

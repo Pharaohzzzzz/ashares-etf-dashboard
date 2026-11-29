@@ -3,24 +3,26 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#080b11">
-  <title>ETF资金雷达</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%230b1421'/%3E%3Cpath d='M15 45V31h7v14zm13 0V20h7v25zm13 0V26h7v19z' fill='%234d8dff'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=20261121-30">
+  <meta name="theme-color" content="#0b1626">
+  <title>ETF 资金雷达</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%2318365f'/%3E%3Ccircle cx='31' cy='33' r='18' fill='none' stroke='%23b9d8ff' stroke-width='2'/%3E%3Ccircle cx='31' cy='33' r='10' fill='none' stroke='%238dbaff' stroke-width='2'/%3E%3Ccircle cx='31' cy='33' r='3' fill='%23d4e8ff'/%3E%3Cpath d='M31 33 48 16' stroke='%23d4e8ff' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css?v=20261124">
   <script src="/vendor/echarts.min.js?v=6.1.0" defer></script>
-  <script src="/app.js?v=20261121-30" defer></script>
+  <script src="/app.js?v=20261124" defer></script>
 </head>
 <body>
   <header class="site-header">
     <div class="brand-block">
-      <div class="brand-mark" aria-hidden="true">
-        <span></span><span></span><span></span>
-      </div>
+      <div class="brand-mark" aria-hidden="true"></div>
       <div>
         <h1>ETF 资金雷达</h1>
-        <p class="brand-subtitle">A 股 ETF 资金监测终端</p>
+        <p class="brand-subtitle">沪深市场监控</p>
       </div>
     </div>
+    <nav class="workspace-nav" aria-label="工作区导航">
+      <a href="#tablePanel">监控列表</a>
+      <a href="#dataHealth">数据状态</a>
+    </nav>
     <div class="header-tools">
       <div class="header-market">
         <div id="marketStatus" class="status-pill status-loading">
@@ -37,7 +39,7 @@
         <button id="manageEtfButton" class="button button-quiet" type="button">管理 ETF</button>
         <button id="refreshButton" class="button button-primary" type="button">
           <span class="button-icon" aria-hidden="true">↻</span>
-          刷新数据
+          刷新行情
         </button>
       </div>
     </div>
@@ -46,13 +48,24 @@
   <main class="page-shell">
     <section class="workspace-intro" aria-labelledby="heroTitle">
       <div class="workspace-title">
-        <p id="monitorEyebrow" class="eyebrow">当前监控 ETF · 公开行情监测</p>
-        <div class="workspace-title-line">
-          <h2 id="heroTitle">ETF 资金监控</h2>
-          <span id="heroCopy" class="workspace-note">观察资金痕迹，不猜测账户身份</span>
-        </div>
+        <p id="overviewDate" class="overview-date">等待行情</p>
+        <h2 id="heroTitle">盘面总览</h2>
+        <p id="monitorEyebrow" class="overview-coverage">正在读取监控池</p>
       </div>
-      <p class="workspace-caption">成交放量、官方份额变化与宽基共振并列呈现；信号用于发现异常，不代表交易账户身份确认。</p>
+      <div class="breadth-panel" role="group" aria-labelledby="breadthTitle">
+        <div class="breadth-heading">
+          <h3 id="breadthTitle">监控池涨跌分布</h3>
+          <span id="breadthCoverage">等待行情</span>
+        </div>
+        <div class="breadth-track" aria-hidden="true">
+          <span id="breadthUpBar"></span><span id="breadthFlatBar"></span><span id="breadthDownBar"></span>
+        </div>
+        <ul class="breadth-legend">
+          <li class="breadth-up">上涨 <strong id="breadthUp">—</strong></li>
+          <li class="breadth-flat">平盘 <strong id="breadthFlat">—</strong></li>
+          <li class="breadth-down">下跌 <strong id="breadthDown">—</strong></li>
+        </ul>
+      </div>
     </section>
 
     <div id="errorBanner" class="error-banner" role="alert" hidden></div>
@@ -60,37 +73,32 @@
     <div class="view-panel">
     <section class="summary-grid" aria-label="市场摘要">
       <article class="summary-card summary-primary">
-        <span class="summary-index" aria-hidden="true">01</span>
         <div class="summary-label">监测池成交额</div>
         <strong id="totalAmount">--</strong>
         <span id="monitorCountFoot" class="summary-foot">等待行情覆盖数据</span>
       </article>
       <article class="summary-card">
-        <span class="summary-index" aria-hidden="true">02</span>
         <div class="summary-label">20日显著放量</div>
         <strong id="volumeUpCount">--</strong>
         <span id="volumeUpFoot" class="summary-foot">成交额达到均值 2 倍</span>
       </article>
       <article class="summary-card summary-official">
-        <span class="summary-index" aria-hidden="true">03</span>
         <div class="summary-label">行情日官方净申购</div>
         <strong id="shareUpCount">--</strong>
         <span class="summary-foot" id="shareUpFoot">等待当日官方份额发布</span>
+        <span id="shareNextFetch" class="summary-schedule" hidden></span>
       </article>
       <article class="summary-card">
-        <span class="summary-index" aria-hidden="true">04</span>
-        <div class="summary-label">评分 ≥ 40</div>
-        <strong id="compositeCount">--</strong>
-        <span class="summary-foot" id="resonanceHint">等待异常资金评分</span>
+        <div class="summary-label">当日申赎指标覆盖</div>
+        <strong id="officialCoverage">--</strong>
+        <span class="summary-foot" id="officialCoverageDate">等待官方份额</span>
       </article>
     </section>
 
     <section id="tablePanel" class="table-panel">
       <div class="table-heading">
         <div>
-          <p class="eyebrow">MARKET MATRIX · LIVE WORKSPACE</p>
-          <h3>ETF 全景表</h3>
-          <p class="section-subtitle">固定名称列与表头 · 置顶优先 · 自定义顺序与列显示</p>
+          <h3>监控列表</h3>
         </div>
         <div class="table-actions">
           <label class="search-box">
@@ -107,8 +115,14 @@
                 <button id="columnSettingsReset" class="text-button" type="button">恢复默认</button>
               </div>
               <div class="column-settings-extra">
-                <span>1024px 及以下默认收起短期收益列</span>
+                <span>1100px 及以下默认收起短期收益列</span>
                 <button id="showNarrowColumns" class="text-button" type="button" aria-pressed="false">展开</button>
+              </div>
+              <label><input type="checkbox" data-column-toggle="indexValuation" checked> 跟踪指数估值</label>
+              <div class="column-settings-extra">
+                <span>估值来源</span>
+                <a class="text-button" href="https://baifenwei.com/indices/" target="_blank" rel="noopener noreferrer">百分位</a>
+                <a class="text-button" href="https://www.csindex.com.cn/" target="_blank" rel="noopener noreferrer">中证指数</a>
               </div>
               <label><input type="checkbox" data-column-toggle="estimatedSubscription5d"> 5日累计估算净申赎</label>
               <label><input type="checkbox" data-column-toggle="estimatedSubscription20d"> 20日累计估算净申赎</label>
@@ -119,6 +133,7 @@
               <label><input type="checkbox" data-column-toggle="sharePercentile"> 250日份额分位</label>
               <label><input type="checkbox" data-column-toggle="marketValue"> 估算基金规模</label>
               <label><input type="checkbox" data-column-toggle="volatility20d"> 20日波动率</label>
+              <label><input type="checkbox" data-column-toggle="researchScore"> 异常资金评分</label>
             </div>
           </details>
           <a class="button button-quiet" href="/api/export.csv">导出 CSV</a>
@@ -145,9 +160,16 @@
               <th data-sort="volumeRatio" aria-sort="none"><button class="sort-button" type="button">20日量比</button></th>
               <th data-sort="return5d" aria-sort="none"><button class="sort-button" type="button">近5日</button></th>
               <th data-sort="return20d" aria-sort="none"><button class="sort-button" type="button">近20日</button></th>
-              <th data-sort="shareDelta" aria-sort="none"><button class="sort-button" type="button">当前日份额变化</button></th>
-              <th data-sort="estimatedSubscription" aria-sort="none"><button class="sort-button" type="button">当前日估算净申赎</button></th>
-              <th>异常资金评分</th>
+              <th data-sort="shareDelta" aria-sort="none"><button class="sort-button" type="button">官方份额变化</button></th>
+              <th data-sort="estimatedSubscription" aria-sort="none"><button class="sort-button" type="button">估算净申赎</button></th>
+              <th scope="col" data-column-key="indexValuation" data-sort="pe" aria-sort="none"><button class="sort-button" type="button" title="跟踪指数市盈率">PE</button></th>
+              <th scope="col" data-column-key="indexValuation" data-sort="pePercentile" aria-sort="none"><button class="sort-button" type="button" title="跟踪指数市盈率历史分位">PE 分位</button></th>
+              <th scope="col" data-column-key="indexValuation" data-sort="pb" aria-sort="none"><button class="sort-button" type="button" title="跟踪指数市净率">PB</button></th>
+              <th scope="col" data-column-key="indexValuation" data-sort="pbPercentile" aria-sort="none"><button class="sort-button" type="button" title="跟踪指数市净率历史分位">PB 分位</button></th>
+              <th scope="col" data-column-key="indexValuation" data-sort="ps" aria-sort="none"><button class="sort-button" type="button" title="跟踪指数市销率">PS</button></th>
+              <th scope="col" data-column-key="indexValuation" data-sort="psPercentile" aria-sort="none"><button class="sort-button" type="button" title="跟踪指数市销率历史分位">PS 分位</button></th>
+              <th scope="col" data-column-key="indexValuation" title="跟踪指数市盈率分位对应的估值冷热">PE 温度</th>
+              <th data-column-key="researchScore" hidden>研究评分</th>
               <th data-column-key="estimatedSubscription5d" data-sort="estimatedSubscription5d" aria-sort="none" hidden><button class="sort-button" type="button">5日累计估算净申赎</button></th>
               <th data-column-key="estimatedSubscription20d" data-sort="estimatedSubscription20d" aria-sort="none" hidden><button class="sort-button" type="button">20日累计估算净申赎</button></th>
               <th data-column-key="shareStreakDays" data-sort="shareStreakDays" aria-sort="none" hidden><button class="sort-button" type="button">连续净申赎</button></th>
@@ -172,38 +194,20 @@
       </div>
     </section>
 
-    <section class="signal-panel">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">SIGNAL BOARD</p>
-          <h3>最近完整评分日异动线索</h3>
-        </div>
-        <span id="scoreBoardAsOf" class="muted-note">评分基于 --</span>
-      </div>
-      <p id="closingSummary" class="muted-note" hidden></p>
-      <div id="signalBoard" class="signal-board">
-        <div class="skeleton-card"></div>
-        <div class="skeleton-card"></div>
-        <div class="skeleton-card"></div>
-      </div>
-    </section>
-
     <section class="footer-grid">
       <article id="methodology" class="info-panel" tabindex="-1">
-        <p class="eyebrow">METHODOLOGY</p>
         <h3>数据口径</h3>
         <p>折溢价率统一使用“市场价 ÷ IOPV − 1”。IOPV 优先采用上交所、深交所官方实时参考净值；交易所不可用时才降级到明确标注的东方财富公开报价字段。来源时间无法可靠对齐时不合并，冲突或过期时不展示当前折溢价。</p>
         <p>20日量比使用当前成交额与前 20 个完整交易日成交额均值计算。交易所官方份额通常不是盘中逐秒数据，当前行情日期尚未发布官方份额时，页面显示“待官方发布”。详情页可切换区间查看官方份额、累计估算净申赎和份额历史分位。</p>
         <p>份额变化使用相邻交易日的官方记录，乘同日不复权收盘价得到净申赎估算。缺少官方份额或同日收盘时保留缺口。份额变化仅用于估计一级市场申赎。</p>
-        <p>评分由成交额量比、份额变化分位、连续净申赎与同类放量构成。40–59 为观察，60–79 为活跃异动，80 以上为高强度异动。</p>
+        <p>评分由成交额量比、份额变化分位、连续净申赎与同类放量构成。40–59 为观察，60–79 为活跃异动，80 以上为高强度异动。评分用于发现异常，无法确认交易账户身份。</p>
       </article>
-      <article class="info-panel">
-        <p class="eyebrow">UPDATE LOG</p>
-        <h3>运行记录</h3>
+      <article id="dataHealth" class="info-panel" aria-labelledby="dataHealthTitle">
+        <h3 id="dataHealthTitle">数据状态与运行记录</h3>
+        <div id="dataStatusPanel" class="data-status-panel"></div>
         <div id="updateLogs" class="update-logs">
           <div class="log-line">等待首次更新</div>
         </div>
-        <div id="dataStatusPanel" class="data-status-panel"></div>
         <details class="data-refresh-tools">
           <summary>按数据类型补抓</summary>
           <div class="data-refresh-actions">
@@ -223,7 +227,7 @@
   <aside id="detailDrawer" class="detail-drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="drawerTitle" tabindex="-1">
     <div class="drawer-head">
       <div>
-        <p id="drawerCategory" class="eyebrow">ETF DETAIL</p>
+        <p id="drawerCategory" class="eyebrow"></p>
         <h2 id="drawerTitle">ETF 详情</h2>
       </div>
       <button id="drawerClose" class="icon-button" type="button" aria-label="关闭详情">×</button>
@@ -237,7 +241,6 @@
   <section id="manageDialog" class="manage-dialog" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="manageTitle" tabindex="-1">
     <div class="drawer-head">
       <div>
-        <p class="eyebrow">ETF CATALOG</p>
         <h2 id="manageTitle">管理 ETF</h2>
         <p id="manageCapacity" class="muted-note">正在读取监控目录...</p>
       </div>

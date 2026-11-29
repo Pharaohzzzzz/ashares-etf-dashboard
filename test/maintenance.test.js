@@ -61,10 +61,12 @@ function createFixture(filePath) {
     turnoverRate: 1,
     shares: 1000,
     marketValue: 4100,
-    timestamp: 1795114800
+    timestamp: Date.parse('2026-01-01T00:00:00Z') / 1000
   };
   db.saveSnapshot(quote, '2026-01-01', '2026-01-01T00:00:00.000Z');
-  db.saveSnapshot(quote, '2026-11-19', '2026-11-19T00:00:00.000Z');
+  db.saveSnapshot({
+    ...quote, timestamp: Date.parse('2026-11-19T00:00:00Z') / 1000
+  }, '2026-11-19', '2026-11-19T00:00:00.000Z');
   db.log('test', 'success', 'old log', '2026-01-01T00:00:00.000Z');
   db.log('test', 'success', 'recent log', '2026-11-19T00:00:00.000Z');
   db.saveDailyMetrics({

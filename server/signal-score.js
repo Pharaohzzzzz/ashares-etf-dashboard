@@ -1,9 +1,10 @@
 'use strict';
 
-const { volumeRatio: calculateVolumeRatio } = require('./metrics');
+const { getOfficialShareAction } = require('../config/etf-share-actions');
+const { officialShareDelta, volumeRatio: calculateVolumeRatio } = require('./metrics');
 
 const SIGNAL_PARAMETERS = Object.freeze({
-  version: 'signal-score-v2.1.0',
+  version: 'signal-score-v2.2.0',
   weights: Object.freeze({
     volume: 35,
     shareChange: 30,
@@ -125,7 +126,7 @@ function calculateSignalScore({
       weight: SIGNAL_PARAMETERS.weights.streak,
       contribution: round(streakFactor * SIGNAL_PARAMETERS.weights.streak),
       direction: streak.direction || 'flat',
-      note: '遇到官方份额日期缺口即中断，不插值'
+      note: '遇到官方份额日期缺口或已确认份额折算即中断，不插值'
     },
     {
       key: 'resonance',
@@ -161,7 +162,7 @@ function calculateSignalScore({
   };
 }
 
-function createShareTimeline(bars, shares, previousDateByDate) {
+function createShareTimeline(code, bars, shares, previousDateByDate) {
   const sharesByDate = new Map(
     shares
       .filter((row) => finite(row.shares))
@@ -169,10 +170,11 @@ function createShareTimeline(bars, shares, previousDateByDate) {
   );
   const deltaByDate = new Map();
   for (let index = 1; index < bars.length; index += 1) {
-    const current = sharesByDate.get(bars[index].date);
-    const previous = sharesByDate.get(previousDateByDate.get(bars[index].date) || bars[index - 1].date);
-    if (!current || !previous) continue;
-    deltaByDate.set(bars[index].date, current.shares - previous.shares);
+    const { date } = bars[index];
+    const current = sharesByDate.get(date);
+    const previous = sharesByDate.get(previousDateByDate.get(date) || bars[index - 1].date);
+    const delta = officialShareDelta(current?.shares, previous?.shares, getOfficialShareAction(code, date));
+    if (delta !== null) deltaByDate.set(date, delta);
   }
 
   const states = new Map();
@@ -228,7 +230,7 @@ function buildSignalScores(dataset, { tradingDates = [] } = {}) {
     return {
       etf,
       bars: sortedBars,
-      shareStates: createShareTimeline(sortedBars, shares, previousDateByDate)
+      shareStates: createShareTimeline(etf.code, sortedBars, shares, previousDateByDate)
     };
   });
   const ratiosByDate = new Map();

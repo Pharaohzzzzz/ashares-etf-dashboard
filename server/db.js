@@ -7,6 +7,35 @@ const {
   ETFS,
   INITIAL_FOCUS
 } = require('../config/etfs');
+const { shanghaiClock } = require('./trading-calendar');
+const { getOfficialShareActions, getShareAdjustmentKind } = require('../config/etf-share-actions');
+
+const QUOTE_CLOCK_SKEW_SECONDS = 30;
+
+function quoteTimeIsValid(timestamp, tradeDate, capturedAt) {
+  const sourceTime = new Date(timestamp * 1000);
+  const captureTime = Date.parse(capturedAt);
+  return Number.isFinite(timestamp) && timestamp > 0 &&
+    Number.isFinite(sourceTime.getTime()) && Number.isFinite(captureTime) &&
+    sourceTime.getTime() <= captureTime + QUOTE_CLOCK_SKEW_SECONDS * 1000 &&
+    shanghaiClock(sourceTime).date === tradeDate &&
+    tradeDate <= shanghaiClock(new Date(captureTime)).date;
+}
+
+// Apply the same checks to old rows so a poisoned snapshot is retained for
+// diagnostics and cannot block a later valid quote.
+const VALID_SNAPSHOT_TIME = `
+  s.trade_date <= date(s.captured_at, '+8 hours')
+  AND NOT EXISTS (
+    SELECT 1 FROM trading_calendar WHERE trade_date = s.trade_date AND is_trading = 0
+  )
+  AND (
+    s.data_time IS NULL OR (
+      unixepoch(s.data_time, 'subsec') <= unixepoch(s.captured_at, 'subsec') + ${QUOTE_CLOCK_SKEW_SECONDS}
+      AND s.trade_date = date(s.data_time, '+8 hours')
+    )
+  )
+`;
 
 function ensureColumn(db, table, column, definition) {
   const exists = db.prepare(`PRAGMA table_info(${table})`).all()
@@ -69,6 +98,43 @@ function runShareUpsert(statement, entry, fetchedAt) {
     entry.source,
     fetchedAt
   );
+}
+
+function repairShareActionMetrics(db) {
+  const read = db.prepare(`
+    SELECT share_delta AS delta, estimated_subscription AS estimate, signals_json AS signals
+    FROM daily_metrics WHERE code = ? AND trade_date = ?
+  `);
+  const update = db.prepare(`
+    UPDATE daily_metrics SET share_delta = NULL, estimated_subscription = NULL, signals_json = ?
+    WHERE code = ? AND trade_date = ?
+  `);
+  for (const { code } of db.prepare('SELECT code FROM etfs').all()) {
+    for (const action of getOfficialShareActions(code)) {
+      if (!getShareAdjustmentKind(action)) continue;
+      const { date } = action;
+      const row = read.get(code, date);
+      if (!row) continue;
+      let signals = row.signals;
+      if (signals) {
+        try {
+          const previous = JSON.parse(signals);
+          if (Array.isArray(previous)) {
+            const hasResonance = previous.some((signal) => signal?.key === 'broad-resonance');
+            const clean = previous.filter((signal) =>
+              signal?.key !== 'share-up' && (signal?.key !== 'candidate' || hasResonance)
+            );
+            if (clean.length !== previous.length) signals = JSON.stringify(clean);
+          }
+        } catch {
+          // Keep any undecodable legacy payload for inspection.
+        }
+      }
+      if (row.delta !== null || row.estimate !== null || signals !== row.signals) {
+        update.run(signals, code, date);
+      }
+    }
+  }
 }
 
 function createDatabase(filePath) {
@@ -138,6 +204,14 @@ function createDatabase(filePath) {
       share_delta REAL,
       estimated_subscription REAL,
       signals_json TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (code, trade_date)
+    );
+
+    CREATE TABLE IF NOT EXISTS review_notes (
+      code TEXT NOT NULL REFERENCES etfs(code),
+      trade_date TEXT NOT NULL,
+      note TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (code, trade_date)
     );
@@ -270,6 +344,10 @@ function createDatabase(filePath) {
   ensureColumn(db, 'share_history', 'official_fetched_at', 'TEXT');
   ensureColumn(db, 'share_history', 'snapshot_fetched_at', 'TEXT');
   ensureColumn(db, 'daily_bars', 'raw_close', 'REAL');
+  ensureColumn(db, 'daily_bars', 'raw_close_source', 'TEXT');
+  ensureColumn(db, 'extended_share_closes', 'source', 'TEXT');
+  ensureColumn(db, 'snapshots', 'quote_source', 'TEXT');
+  ensureColumn(db, 'daily_bars', 'fetched_at', 'TEXT');
   ensureColumn(db, 'etfs', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'etfs', 'is_highlighted', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'etfs', 'sort_order', 'INTEGER NOT NULL DEFAULT 1000');
@@ -331,6 +409,8 @@ function createDatabase(filePath) {
       throw error;
     }
   }
+
+  repairShareActionMetrics(db);
 
   return {
     raw: db,
@@ -497,25 +577,29 @@ function createDatabase(filePath) {
       }
       return this.getEtfs();
     },
-    upsertBars(code, bars) {
+    upsertBars(code, bars, fetchedAt = null) {
       const statement = db.prepare(`
         INSERT INTO daily_bars(
           code, date, open, close, high, low, volume, amount,
-          amplitude, change_percent, change, turnover_rate, raw_close
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          amplitude, change_percent, change, turnover_rate, raw_close, raw_close_source, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(code, date) DO UPDATE SET
           open = excluded.open, close = excluded.close, high = excluded.high, low = excluded.low,
           volume = excluded.volume, amount = excluded.amount, amplitude = excluded.amplitude,
           change_percent = excluded.change_percent, change = excluded.change,
           turnover_rate = excluded.turnover_rate,
-          raw_close = COALESCE(excluded.raw_close, daily_bars.raw_close)
+          raw_close = COALESCE(excluded.raw_close, daily_bars.raw_close),
+          raw_close_source = CASE WHEN excluded.raw_close IS NULL
+            THEN daily_bars.raw_close_source ELSE excluded.raw_close_source END,
+          fetched_at = COALESCE(excluded.fetched_at, daily_bars.fetched_at)
       `);
       db.exec('BEGIN');
       try {
         for (const bar of bars) {
           statement.run(
             code, bar.date, bar.open, bar.close, bar.high, bar.low, bar.volume, bar.amount,
-            bar.amplitude, bar.changePercent, bar.change, bar.turnoverRate, bar.rawClose ?? null
+            bar.amplitude, bar.changePercent, bar.change, bar.turnoverRate, bar.rawClose ?? null,
+            bar.rawCloseSource ?? null, fetchedAt
           );
         }
         db.exec('COMMIT');
@@ -526,11 +610,14 @@ function createDatabase(filePath) {
     },
     getBars(code, limit = 520) {
       return db.prepare(`
-        SELECT date, open, close, raw_close AS rawClose, high, low, volume, amount, amplitude,
-               change_percent AS changePercent, change, turnover_rate AS turnoverRate
+        SELECT b.date, b.open, b.close, COALESCE(b.raw_close, e.close) AS rawClose,
+               CASE WHEN b.raw_close IS NULL THEN e.source ELSE b.raw_close_source END AS rawCloseSource,
+               b.high, b.low, b.volume, b.amount, b.amplitude,
+               b.change_percent AS changePercent, b.change, b.turnover_rate AS turnoverRate, b.fetched_at AS fetchedAt
         FROM (
           SELECT * FROM daily_bars WHERE code = ? ORDER BY date DESC LIMIT ?
-        ) ORDER BY date ASC
+        ) b LEFT JOIN extended_share_closes e ON e.code = b.code AND e.trade_date = b.date
+        ORDER BY b.date ASC
       `).all(code, limit);
     },
     countBars(code) {
@@ -573,16 +660,19 @@ function createDatabase(filePath) {
         .reverse();
     },
     saveSnapshot(quote, tradeDate, capturedAt) {
+      if (quote.timestamp != null && !quoteTimeIsValid(quote.timestamp, tradeDate, capturedAt)) return false;
+      if (this.getTradingCalendar(tradeDate)?.isTrading === 0) return false;
       const dataTime = quote.timestamp
         ? new Date(quote.timestamp * 1000).toISOString()
         : null;
       const result = db.prepare(`
         INSERT INTO snapshots(
           code, captured_at, trade_date, data_time, price, previous_close, change,
-          change_percent, open, high, low, volume, amount, turnover_rate, shares, market_value
-        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          change_percent, open, high, low, volume, amount, turnover_rate, shares, market_value, quote_source
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
           WHERE ? IS NULL OR NOT EXISTS (
-            SELECT 1 FROM snapshots WHERE code = ? AND data_time > ?
+            SELECT 1 FROM snapshots s
+            WHERE s.code = ? AND s.data_time > ? AND (${VALID_SNAPSHOT_TIME})
           )
         ON CONFLICT(code, captured_at) DO UPDATE SET
           trade_date = excluded.trade_date, data_time = excluded.data_time,
@@ -591,30 +681,30 @@ function createDatabase(filePath) {
           open = excluded.open, high = excluded.high, low = excluded.low,
           volume = excluded.volume, amount = excluded.amount,
           turnover_rate = excluded.turnover_rate, shares = excluded.shares,
-          market_value = excluded.market_value
+          market_value = excluded.market_value, quote_source = excluded.quote_source
       `).run(
         quote.code, capturedAt, tradeDate, dataTime, quote.price, quote.previousClose,
         quote.change, quote.changePercent, quote.open, quote.high, quote.low,
-        quote.volume, quote.amount, quote.turnoverRate, quote.shares, quote.marketValue,
+        quote.volume, quote.amount, quote.turnoverRate, quote.shares, quote.marketValue, quote.quoteSource ?? null,
         dataTime, quote.code, dataTime
       );
       return result.changes > 0;
     },
     getLatestSnapshots() {
       return db.prepare(`
-        SELECT s.*
-        FROM etfs e JOIN snapshots s ON s.id = (
-          SELECT id FROM snapshots WHERE code = e.code
-          ORDER BY data_time DESC, captured_at DESC LIMIT 1
+        SELECT selected.*
+        FROM etfs e JOIN snapshots selected ON selected.id = (
+          SELECT s.id FROM snapshots s WHERE s.code = e.code AND (${VALID_SNAPSHOT_TIME})
+          ORDER BY s.data_time DESC, s.captured_at DESC LIMIT 1
         )
-        ORDER BY s.code
+        ORDER BY selected.code
       `).all();
     },
     getClosingSnapshotCodes(tradeDate) {
       return db.prepare(`
         SELECT e.code FROM etfs e WHERE e.enabled = 1 AND EXISTS (
           SELECT 1 FROM snapshots s WHERE s.code = e.code AND s.trade_date = ?
-            AND s.data_time >= ? AND s.price > 0
+            AND s.data_time >= ? AND s.price > 0 AND (${VALID_SNAPSHOT_TIME})
         )
       `).all(tradeDate, `${tradeDate}T07:00:00`).map((row) => row.code);
     },
@@ -770,8 +860,8 @@ function createDatabase(filePath) {
       `).get(code, tradeDate);
       if (shareRecord?.shares !== undefined) return shareRecord.shares;
       const row = db.prepare(`
-        SELECT shares FROM snapshots
-        WHERE code = ? AND trade_date < ? AND shares IS NOT NULL
+        SELECT shares FROM snapshots s
+        WHERE code = ? AND trade_date < ? AND shares IS NOT NULL AND (${VALID_SNAPSHOT_TIME})
         ORDER BY trade_date DESC, captured_at DESC
         LIMIT 1
       `).get(code, tradeDate);
@@ -793,8 +883,8 @@ function createDatabase(filePath) {
                captured_at AS fetchedAt,
                NULL AS officialFetchedAt,
                captured_at AS snapshotFetchedAt
-        FROM snapshots
-        WHERE code = ? AND trade_date < ? AND shares IS NOT NULL
+        FROM snapshots s
+        WHERE code = ? AND trade_date < ? AND shares IS NOT NULL AND (${VALID_SNAPSHOT_TIME})
         ORDER BY trade_date DESC, captured_at DESC
         LIMIT 1
       `).get(code, tradeDate);
@@ -899,13 +989,13 @@ function createDatabase(filePath) {
     },
     saveExtendedCloses(code, rows) {
       const statement = db.prepare(`
-        INSERT INTO extended_share_closes(code, trade_date, close) VALUES (?, ?, ?)
-        ON CONFLICT(code, trade_date) DO UPDATE SET close = excluded.close
+        INSERT INTO extended_share_closes(code, trade_date, close, source) VALUES (?, ?, ?, ?)
+        ON CONFLICT(code, trade_date) DO UPDATE SET close = excluded.close, source = excluded.source
       `);
       db.exec('BEGIN');
       try {
-        for (const { date, rawClose } of rows) {
-          if (Number.isFinite(rawClose) && rawClose > 0) statement.run(code, date, rawClose);
+        for (const { date, rawClose, rawCloseSource } of rows) {
+          if (Number.isFinite(rawClose) && rawClose > 0) statement.run(code, date, rawClose, rawCloseSource ?? null);
         }
         db.exec('COMMIT');
       } catch (error) {
@@ -915,10 +1005,10 @@ function createDatabase(filePath) {
     },
     readExtendedCloses(code, from, through) {
       const rows = db.prepare(`
-        SELECT trade_date AS date, close AS rawClose FROM extended_share_closes
+        SELECT trade_date AS date, close AS rawClose, source AS rawCloseSource FROM extended_share_closes
         WHERE code = ? AND trade_date BETWEEN ? AND ?
         UNION ALL
-        SELECT date, raw_close AS rawClose FROM daily_bars
+        SELECT date, raw_close AS rawClose, raw_close_source AS rawCloseSource FROM daily_bars
         WHERE code = ? AND date BETWEEN ? AND ? AND raw_close > 0
       `).all(code, from, through, code, from, through);
       return [...new Map(rows.map((row) => [row.date, row])).values()];
@@ -1208,7 +1298,7 @@ function createDatabase(filePath) {
     },
     getDataDates() {
       return {
-        quoteDate: db.prepare('SELECT MAX(trade_date) AS date FROM snapshots').get().date || null,
+        quoteDate: this.getLatestSnapshots().map(({ trade_date }) => trade_date).sort().at(-1) || null,
         barDate: db.prepare('SELECT MAX(date) AS date FROM daily_bars').get().date || null,
         officialShareDate: db.prepare(`
           SELECT MAX(trade_date) AS date
@@ -1221,8 +1311,9 @@ function createDatabase(filePath) {
     getEtfDataDates(code) {
       return {
         quoteDate: db.prepare(
-          'SELECT MAX(trade_date) AS date FROM snapshots WHERE code = ?'
-        ).get(code).date || null,
+          `SELECT s.trade_date AS date FROM snapshots s WHERE s.code = ? AND (${VALID_SNAPSHOT_TIME})
+           ORDER BY s.data_time DESC, s.captured_at DESC LIMIT 1`
+        ).get(code)?.date || null,
         barDate: db.prepare(
           'SELECT MAX(date) AS date FROM daily_bars WHERE code = ?'
         ).get(code).date || null,
